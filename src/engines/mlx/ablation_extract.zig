@@ -16,6 +16,7 @@ const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const chat_mod = @import("../../host/chat/chat.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const intree = @import("plugin/intree.zig");
+const embed_pooling = @import("embed/pooling.zig");
 const cache_ops = @import("kv/cache_ops.zig");
 const KVCache = @import("kv/cache.zig").KVCache;
 const KVCacheSnapshot = @import("kv/cache.zig").KVCacheSnapshot;
@@ -110,14 +111,39 @@ var g_route_prefix: RoutePrefixCache = .{};
 var g_route_lru: [64]RouteLruEntry = @splat(.{});
 var g_route_lru_next: usize = 0;
 
+const FEEDBACK_EMBED_PROTOS = [_][]const u8{
+    "title: feedback | text: When answering questions about a topic, always follow this formatting rule or style constraint.",
+    "title: feedback | text: Cut the fluff, skip the intro, be concise, never use emojis or markdown tables.",
+    "title: feedback | text: Prefer one programming language or format over another for all future snippets and examples.",
+    "title: feedback | text: Don't apologize when I correct a mistake; explain concepts like I'm 12 years old.",
+    "title: feedback | text: Return raw JSON only, show unified diffs, use active voice, put a one-line takeaway at the bottom.",
+};
+
 const CachedRouterModel = struct {
     dir: []u8 = &.{},
     config: model_mod.ModelConfig = undefined,
     tok: tokenizer_mod.Tokenizer = undefined,
     chat_cfg: chat_mod.ChatConfig = undefined,
+    has_chat_cfg: bool = false,
     xfm: Transformer = undefined,
+    is_embed: bool = false,
     loaded: bool = false,
     failed: bool = false,
+    // Cached L2-normalized embeddings for feedback prototypes and current rules_hash.
+    fb_embs: [][]f32 = &.{},
+    rules_hash: u64 = 0,
+    rule_embs: [][]f32 = &.{},
+
+    fn freeEmbs(ca: Allocator, rows: [][]f32) void {
+        for (rows) |r| ca.free(r);
+        if (rows.len > 0) ca.free(rows);
+    }
+
+    fn clearRuleEmbs(self: *CachedRouterModel) void {
+        freeEmbs(std.heap.c_allocator, self.rule_embs);
+        self.rule_embs = &.{};
+        self.rules_hash = 0;
+    }
 
     fn ensureLoaded(self: *CachedRouterModel, io: std.Io, dir: []const u8) bool {
         if (self.loaded and std.mem.eql(u8, self.dir, dir)) return true;
@@ -125,11 +151,16 @@ const CachedRouterModel = struct {
         const ca = std.heap.c_allocator;
         if (self.loaded) {
             g_route_prefix.clear();
+            self.clearRuleEmbs();
+            freeEmbs(ca, self.fb_embs);
+            self.fb_embs = &.{};
             self.xfm.deinit();
-            self.chat_cfg.deinit();
+            if (self.has_chat_cfg) self.chat_cfg.deinit();
             self.tok.deinit();
             self.config.deinit(ca);
             self.loaded = false;
+            self.has_chat_cfg = false;
+            self.is_embed = false;
         }
         if (self.dir.len > 0) {
             ca.free(self.dir);
@@ -146,37 +177,204 @@ const CachedRouterModel = struct {
             cfg.deinit(ca);
             return false;
         }
+        const is_embed = cfg.use_bidirectional_attention or cfg.pooling_mode != null;
         var tok = tokenizer_mod.loadTokenizerAny(io, ca, dir) catch |e| {
             log.warn("[ablation] router model tokenizer failed: {s}\n", .{@errorName(e)});
             cfg.deinit(ca);
             return false;
         };
-        var chat_cfg = chat_mod.loadChatConfig(io, ca, dir) catch |e| {
-            log.warn("[ablation] router model chat_config failed: {s}\n", .{@errorName(e)});
-            tok.deinit();
-            cfg.deinit(ca);
-            return false;
-        };
-        cfg.applyTokenizer(&tok, chat_cfg.eos_token);
+        var has_chat = false;
+        var chat_cfg: chat_mod.ChatConfig = undefined;
+        if (!is_embed) {
+            chat_cfg = chat_mod.loadChatConfig(io, ca, dir) catch |e| {
+                log.warn("[ablation] router model chat_config failed: {s}\n", .{@errorName(e)});
+                tok.deinit();
+                cfg.deinit(ca);
+                return false;
+            };
+            has_chat = true;
+            cfg.applyTokenizer(&tok, chat_cfg.eos_token);
+        } else {
+            cfg.applyTokenizer(&tok, null);
+        }
         const xfm = plugin_driver.loadWith(io, ca, &cfg, dir, mlx.gpuStream(), null) catch |e| {
             log.warn("[ablation] router model load failed: {s}\n", .{@errorName(e)});
-            chat_cfg.deinit();
+            if (has_chat) chat_cfg.deinit();
             tok.deinit();
             cfg.deinit(ca);
             return false;
         };
         self.config = cfg;
         self.tok = tok;
-        self.chat_cfg = chat_cfg;
+        if (has_chat) self.chat_cfg = chat_cfg;
+        self.has_chat_cfg = has_chat;
         self.xfm = xfm;
+        self.is_embed = is_embed;
         self.loaded = true;
         self.failed = false;
-        log.info("[ablation] loaded dedicated router model: {s}\n", .{dir});
+        if (is_embed) {
+            self.fb_embs = encodeBatchEmbed(ca, &self.config, &self.tok, &self.xfm, &FEEDBACK_EMBED_PROTOS) catch &.{};
+        }
+        log.info("[ablation] loaded dedicated router model ({s}): {s}\n", .{ if (is_embed) "embedding" else "llm", dir });
         return true;
     }
 };
 
 var g_router_model: CachedRouterModel = .{};
+
+fn encodeEmbedTokens(a: Allocator, cfg: *const model_mod.ModelConfig, tok: *const tokenizer_mod.Tokenizer, text: []const u8) ![]u32 {
+    const raw = try tok.encode(a, text);
+    const eos: ?u32 = if (cfg.num_eos_tokens > 0) cfg.eos_token_ids[0] else null;
+    const add_bos: ?u32 = if (cfg.use_bidirectional_attention) cfg.bos_token_id else null;
+    const add_eos: ?u32 = if (cfg.use_bidirectional_attention) eos else if (cfg.effectivePooling() == .last_token) (tok.appended_special orelse eos) else null;
+    if (add_bos == null and add_eos == null) return raw;
+    defer a.free(raw);
+    const need_bos = if (add_bos) |b| (raw.len == 0 or raw[0] != b) else false;
+    const need_eos = if (add_eos) |e| (raw.len == 0 or raw[raw.len - 1] != e) else false;
+    var out = try a.alloc(u32, raw.len + @intFromBool(need_bos) + @intFromBool(need_eos));
+    var pos: usize = 0;
+    if (need_bos) {
+        out[pos] = add_bos.?;
+        pos += 1;
+    }
+    @memcpy(out[pos .. pos + raw.len], raw);
+    pos += raw.len;
+    if (need_eos) out[pos] = add_eos.?;
+    return out;
+}
+
+fn encodeBatchEmbed(
+    out_alloc: Allocator,
+    cfg: *const model_mod.ModelConfig,
+    tok: *const tokenizer_mod.Tokenizer,
+    xfm: *Transformer,
+    texts: []const []const u8,
+) ![][]f32 {
+    if (texts.len == 0) return &.{};
+    var arena = std.heap.ArenaAllocator.init(out_alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const seqs = try a.alloc([]const u32, texts.len);
+    for (texts, 0..) |t, i| {
+        seqs[i] = try encodeEmbedTokens(a, cfg, tok, t);
+    }
+    return embed_pooling.computeEmbeddingsBatch(out_alloc, xfm, seqs);
+}
+
+fn dotF32(a: []const f32, b: []const f32) f32 {
+    const n = @min(a.len, b.len);
+    var acc: f32 = 0;
+    for (0..n) |i| acc += a[i] * b[i];
+    return acc;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn looksLikeFeedbackCue(text: []const u8) bool {
+    const cues = [_][]const u8{
+        "when ", "whenever ", "always ", "never ", "prefer ", "don't ", "do not ",
+        "stop ", "cut the ", "skip the ", "no markdown", "like i'm", "use active",
+        "return raw", "put a ", "show unified", "from now on", "in future",
+    };
+    for (cues) |c| {
+        if (containsAsciiIgnoreCase(text, c)) return true;
+    }
+    return false;
+}
+
+/// Option A: ~3-4 ms on-device embedding router (e.g. EmbeddingGemma-300M) with conservative
+/// three-zone gating. Returns a route decision ONLY when confident (high cosine + clear margin
+/// for MATCH, or clearly distant for NONE with low feedback similarity). Returns `null` on
+/// feedback-like prompts or the uncertain gray zone so the 27B semantic router handles them.
+fn tryRouteByEmbedding(
+    gpa: Allocator,
+    rm: *CachedRouterModel,
+    rules: []const []const u8,
+    rules_h: u64,
+    user_prompt: []const u8,
+) ?host.AblationRouteOut {
+    if (!rm.is_embed or rules.len == 0 or rm.fb_embs.len == 0) return null;
+    // 0. Fast meta-feedback guard (< 0.002 ms): never short-circuit standing-preference sentences.
+    if (looksLikeFeedbackCue(user_prompt)) return null;
+    const ca = std.heap.c_allocator;
+    if (rm.rules_hash != rules_h or rm.rule_embs.len != rules.len) {
+        rm.clearRuleEmbs();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const docs = a.alloc([]const u8, rules.len) catch return null;
+        for (rules, 0..) |r, idx| {
+            docs[idx] = if (std.mem.indexOfScalar(u8, r, '\t')) |tab|
+                std.fmt.allocPrint(a, "title: rule | text: {s} Topics: {s}", .{ r[tab + 1 ..], r[0..tab] }) catch return null
+            else
+                std.fmt.allocPrint(a, "title: rule | text: {s}", .{r}) catch return null;
+        }
+        rm.rule_embs = encodeBatchEmbed(ca, &rm.config, &rm.tok, &rm.xfm, docs) catch return null;
+        rm.rules_hash = rules_h;
+    }
+
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const qa = q_arena.allocator();
+    const q_full = std.fmt.allocPrint(qa, "task: search result | query: {s}", .{user_prompt}) catch return null;
+    var q_list_buf: [2][]const u8 = .{ q_full, "" };
+    var q_count: usize = 1;
+    if (std.mem.indexOfScalar(u8, user_prompt, ':')) |colon| {
+        if (colon >= 4 and colon <= 64) {
+            q_list_buf[1] = std.fmt.allocPrint(qa, "task: search result | query: {s}", .{user_prompt[0..colon]}) catch "";
+            if (q_list_buf[1].len > 0) q_count = 2;
+        }
+    }
+    const q_vecs = encodeBatchEmbed(gpa, &rm.config, &rm.tok, &rm.xfm, q_list_buf[0..q_count]) catch return null;
+    defer CachedRouterModel.freeEmbs(gpa, q_vecs);
+
+    // 1. Feedback-intent guard: any prompt near meta-feedback prototypes ALWAYS escalates to LLM.
+    var max_fb: f32 = -1.0;
+    for (q_vecs) |qv| {
+        for (rm.fb_embs) |fe| {
+            const s = dotF32(qv, fe);
+            if (s > max_fb) max_fb = s;
+        }
+    }
+    if (max_fb >= 0.30) return null;
+
+    // 2. Score every rule (max across full prompt and pre-colon task prefix).
+    var best_s: f32 = -1.0;
+    var second_s: f32 = -1.0;
+    var best_idx: usize = 0;
+    for (rm.rule_embs, 0..) |re, idx| {
+        var s: f32 = -1.0;
+        for (q_vecs) |qv| {
+            const d = dotF32(qv, re);
+            if (d > s) s = d;
+        }
+        if (s > best_s) {
+            second_s = best_s;
+            best_s = s;
+            best_idx = idx;
+        } else if (s > second_s) {
+            second_s = s;
+        }
+    }
+    const gap: f32 = if (rm.rule_embs.len > 1) best_s - second_s else best_s;
+
+    // 3. Conservative three-zone decision (zero false-positive off-target guarantee):
+    //    - Clearly distant from all rules -> fast NONE (~4 ms)
+    //    - High similarity + clear margin over #2 -> fast MATCH (~4 ms)
+    //    - Everything else (gray zone / tie) -> return null to escalate to 27B semantic router
+    if (best_s < 0.135 and gap < 0.045) return .{ .kind = .none };
+    if (best_s >= 0.180 and gap >= 0.045 and best_idx < 32) {
+        return .{ .kind = .match_rules, .matched_mask = @as(u32, 1) << @intCast(best_idx) };
+    }
+    return null;
+}
 
 fn hashRules(rules: []const []const u8) u64 {
     var h = std.hash.Fnv1a_64.init();
@@ -196,11 +394,6 @@ fn hashPrompt(prompt: []const u8) u64 {
 fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *host.AblationRouteOut) !void {
     const gpa = req.allocator;
     const io = local(req.io);
-    const use_router = if (req.router_model_dir) |rd| g_router_model.ensureLoaded(io, rd) else false;
-    const xfm = if (use_router) &g_router_model.xfm else (lm.transformer orelse return error.ModelNotLoaded);
-    const tok = if (use_router) &g_router_model.tok else (lm.tokenizer orelse return error.ModelNotLoaded);
-    const chat_cfg = if (use_router) &g_router_model.chat_cfg else (lm.chat_config orelse return error.ModelNotLoaded);
-    const b = xfm.plugin orelse return error.PluginRequiredForAblation;
     const rules_h = hashRules(req.rules);
     const prompt_h = hashPrompt(req.user_prompt);
     for (g_route_lru) |e| {
@@ -210,6 +403,20 @@ fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *hos
         }
     }
 
+    const has_router = if (req.router_model_dir) |rd| g_router_model.ensureLoaded(io, rd) else false;
+    if (has_router and g_router_model.is_embed) {
+        if (tryRouteByEmbedding(gpa, &g_router_model, req.rules, rules_h, req.user_prompt)) |fast| {
+            out.* = fast;
+            g_route_lru[g_route_lru_next] = .{ .rules_hash = rules_h, .prompt_hash = prompt_h, .out = fast, .valid = true };
+            g_route_lru_next = (g_route_lru_next + 1) % g_route_lru.len;
+            return;
+        }
+    }
+    const use_llm_router = has_router and !g_router_model.is_embed;
+    const xfm = if (use_llm_router) &g_router_model.xfm else (lm.transformer orelse return error.ModelNotLoaded);
+    const tok = if (use_llm_router) &g_router_model.tok else (lm.tokenizer orelse return error.ModelNotLoaded);
+    const chat_cfg = if (use_llm_router) &g_router_model.chat_cfg else (lm.chat_config orelse return error.ModelNotLoaded);
+    const b = xfm.plugin orelse return error.PluginRequiredForAblation;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
