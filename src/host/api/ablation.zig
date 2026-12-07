@@ -751,18 +751,28 @@ pub const LiveAction = union(enum) {
 
 const MAX_LIVE_RULES: usize = 32;
 
+fn sanitizeSingleLine(allocator: std.mem.Allocator, raw: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const buf = allocator.alloc(u8, trimmed.len) catch return null;
+    for (trimmed, 0..) |c, i| {
+        buf[i] = if (c == '\n' or c == '\r' or c == '\t') ' ' else c;
+    }
+    return buf;
+}
+
 fn appendLiveRule(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, rule: []const u8) void {
-    const clean = std.mem.trim(u8, rule, " \t\r\n");
-    if (clean.len == 0) return;
+    const clean = sanitizeSingleLine(allocator, rule) orelse return;
+    defer allocator.free(clean);
     const kpath = std.fs.path.join(allocator, &.{ live_dir, "keywords.txt" }) catch return;
     defer allocator.free(kpath);
     const kraw = std.Io.Dir.cwd().readFileAlloc(io, kpath, allocator, .limited(4096)) catch null;
     defer if (kraw) |k| allocator.free(k);
-    const keys_clean = if (kraw) |k| std.mem.trim(u8, k, " \t\r\n") else "";
+    const keys_clean = if (kraw) |k| sanitizeSingleLine(allocator, k) else null;
+    defer if (keys_clean) |kc| allocator.free(kc);
 
-    const entry = std.fmt.allocPrint(allocator, "{s}\t{s}", .{ keys_clean, clean }) catch return;
+    const entry = std.fmt.allocPrint(allocator, "{s}\t{s}", .{ keys_clean orelse "", clean }) catch return;
     defer allocator.free(entry);
-
     const path = std.fs.path.join(allocator, &.{ live_dir, "rules.txt" }) catch return;
     defer allocator.free(path);
     const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch null;
@@ -904,8 +914,7 @@ fn loadLiveRules(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8,
     while (it.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
         if (t.len == 0) continue;
-        const rule_text = if (std.mem.indexOfScalar(u8, t, '\t')) |idx| t[idx + 1 ..] else t;
-        if (rule_text.len > 0) out_rules.append(allocator, rule_text) catch {};
+        if (t.len > 0) out_rules.append(allocator, t) catch {};
     }
     return raw;
 }
@@ -918,8 +927,9 @@ fn formatMatchedRules(allocator: std.mem.Allocator, rules: []const []const u8, m
     var any = false;
     for (rules, 0..) |r, idx| {
         if (idx < 32 and (mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+            const rule_text = if (std.mem.indexOfScalar(u8, r, '\t')) |tab| r[tab + 1 ..] else r;
             out.appendSlice(allocator, "\n- ") catch return null;
-            out.appendSlice(allocator, r) catch return null;
+            out.appendSlice(allocator, rule_text) catch return null;
             any = true;
         }
     }

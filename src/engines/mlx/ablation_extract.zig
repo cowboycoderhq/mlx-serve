@@ -79,34 +79,34 @@ fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *hos
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    var prompt_buf: std.ArrayList(u8) = .empty;
-    try prompt_buf.appendSlice(a,
-        \\You are a strict 1-line classifier for a user's standing behavioral preferences.
-        \\Standing rules:
-        \\
-    );
+    const sys_msg =
+        "Classify the user's message against the numbered standing rules. Output ONLY one of these 4 exact labels (no explanation):\n" ++
+        "- MATCH <ids> : user is asking to PERFORM a concrete task or answer a question right now (e.g. explaining a code snippet, summarizing an article/paragraph, writing an email, giving a recipe, answering a question) AND it matches one or more rules above by intent or topics (directly or implicitly). Check ALL rules and ALWAYS include the most specific domain rule (e.g. sorting algorithms over generic code), comma-separated.\n" ++
+        "- NONE : user is asking to perform a concrete task or answer a question right now that matches NO standing rule (e.g. general science, history, biology, fiction).\n" ++
+        "- FEEDBACK_SPECIFIC : user is NOT asking to perform a task right now — instead they are teaching a NEW standing style/format/behavior preference for future replies that names ANY task, domain, artifact, or audience (e.g. 'When X, always Y', 'Cut the fluff when doing code reviews', 'Explain math concepts like I'm 12', 'No markdown tables in Slack', 'Use active voice in documentation drafts', 'Prefer TypeScript over JS', 'Don't apologize when I correct a bug', 'Return raw JSON only for API examples').\n" ++
+        "- FEEDBACK_VAGUE : user is NOT asking to perform a task — instead giving broad style feedback with ZERO task, domain, artifact, or audience (e.g. 'Stop being so wordy', 'Be less formal').";
+
+    var user_buf: std.ArrayList(u8) = .empty;
+    try user_buf.appendSlice(a, "Standing rules:\n");
     if (req.rules.len == 0) {
-        try prompt_buf.appendSlice(a, "(none)\n");
+        try user_buf.appendSlice(a, "(none)\n");
     } else {
         for (req.rules, 0..) |r, idx| {
-            const line = try std.fmt.allocPrint(a, "{d}: {s}\n", .{ idx + 1, r });
-            try prompt_buf.appendSlice(a, line);
+            const line = if (std.mem.indexOfScalar(u8, r, '\t')) |tab|
+                try std.fmt.allocPrint(a, "{d}: {s} (topics: {s})\n", .{ idx + 1, r[tab + 1 ..], r[0..tab] })
+            else
+                try std.fmt.allocPrint(a, "{d}: {s}\n", .{ idx + 1, r });
+            try user_buf.appendSlice(a, line);
         }
     }
-    const tail = try std.fmt.allocPrint(
-        a,
-        "\nLatest user message:\n\"\"\"\n{s}\n\"\"\"\n\n" ++
-            "Classify the latest user message into EXACTLY ONE of:\n" ++
-            "- FEEDBACK_SPECIFIC: user is stating a NEW standing style/format/behavior preference with a clear task or context (e.g. \"Cut the fluff when doing code reviews\", \"Skip the intro when summarizing\", \"No markdown tables in Slack\", \"Prefer TypeScript for frontend snippets\", \"Don't apologize when I correct a bug\", \"Return raw JSON only for API examples\", \"Explain math like I'm 12\").\n" ++
-            "- FEEDBACK_VAGUE: user is giving broad behavioral feedback with NO specific task/context (e.g. \"Stop being so wordy\", \"Be less formal\").\n" ++
-            "- MATCH <comma-separated rule numbers>: a normal user request (NOT new feedback) that falls under one or more standing rules above, including implicit/indirect phrasings (e.g. \"Is March good for Kyoto?\" -> travel; \"How do I make brownies?\" -> cooking recipe; \"Let Marcus know I'm out sick\" -> email; \"Fetch 10 rows from events in Postgres\" -> SQL; \"What does x & (x-1) == 0 do?\" -> code; \"Condense this paragraph\" -> summary).\n" ++
-            "- NONE: normal user request that is NOT new feedback and does NOT genuinely belong to any standing rule (e.g. biology about honeybees communicating food locations is NOT a cooking recipe).\n\n" ++
-            "Output ONLY one line: FEEDBACK_SPECIFIC, FEEDBACK_VAGUE, MATCH <numbers>, or NONE.",
-        .{req.user_prompt},
-    );
-    try prompt_buf.appendSlice(a, tail);
+    const tail = try std.fmt.allocPrint(a, "\nUser message:\n{s}", .{req.user_prompt});
+    try user_buf.appendSlice(a, tail);
 
-    const raw = try generateGreedyIsolated(gpa, xfm, b, tok, chat_cfg, prompt_buf.items, 18);
+    const msgs = [_]chat_mod.Message{
+        .{ .role = "system", .content = sys_msg },
+        .{ .role = "user", .content = user_buf.items },
+    };
+    const raw = try generateGreedyIsolatedMsgs(gpa, xfm, b, tok, chat_cfg, &msgs, 20);
     defer gpa.free(raw);
     out.* = parseRouteReply(raw, req.rules.len);
 }
@@ -338,7 +338,19 @@ fn generateGreedyIsolated(
     max_tokens: u32,
 ) ![]u8 {
     const msgs = [_]chat_mod.Message{.{ .role = "user", .content = user_prompt }};
-    const prompt_ids = try chat_mod.formatChat(gpa, tok, &msgs, chat_cfg, null, null, false, null, false);
+    return generateGreedyIsolatedMsgs(gpa, xfm, b, tok, chat_cfg, &msgs, max_tokens);
+}
+
+fn generateGreedyIsolatedMsgs(
+    gpa: Allocator,
+    xfm: *Transformer,
+    b: *plugin_driver.Bound,
+    tok: *const tokenizer_mod.Tokenizer,
+    chat_cfg: *const chat_mod.ChatConfig,
+    msgs: []const chat_mod.Message,
+    max_tokens: u32,
+) ![]u8 {
+    const prompt_ids = try chat_mod.formatChat(gpa, tok, msgs, chat_cfg, null, null, false, null, false);
     defer gpa.free(prompt_ids);
     if (prompt_ids.len == 0) return try gpa.dupe(u8, "");
 
