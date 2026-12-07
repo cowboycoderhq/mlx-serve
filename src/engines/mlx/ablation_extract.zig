@@ -20,6 +20,7 @@ const cache_ops = @import("kv/cache_ops.zig");
 const KVCache = @import("kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("ssm/entry.zig").SSMCacheEntry;
 const ForwardCtx = @import("forward_ctx.zig").ForwardCtx;
+const LoadedModel = @import("../../host/registry/registry.zig").LoadedModel;
 const Transformer = @import("transformer.zig").Transformer;
 
 const Allocator = std.mem.Allocator;
@@ -49,6 +50,263 @@ const default_negative = [_][]const u8{
 pub fn extractAbi(req: *const host.AblationExtractReq, out: *host.AblationExtractOut) ?[]const u8 {
     run(req, out) catch |e| return @errorName(e);
     return null;
+}
+
+pub fn extractFeedbackLoadedAbi(lm: *LoadedModel, req: *const host.AblationFeedbackReq, out: *host.AblationExtractOut) ?[]const u8 {
+    runFeedbackLoaded(lm, req, out) catch |e| return @errorName(e);
+    return null;
+}
+
+pub fn extractFeedbackOfflineAbi(req: *const host.AblationFeedbackReq, out: *host.AblationExtractOut) ?[]const u8 {
+    runFeedbackOffline(req, out) catch |e| return @errorName(e);
+    return null;
+}
+
+fn runFeedbackOffline(req: *const host.AblationFeedbackReq, out: *host.AblationExtractOut) !void {
+    const io = local(req.io);
+    const gpa = req.allocator;
+    var config = try model_mod.parseConfig(io, gpa, req.model_dir);
+    defer config.deinit(gpa);
+    if (config.plugin == null) return error.PluginRequiredForAblation;
+    var tok = try tokenizer_mod.loadTokenizerAny(io, gpa, req.model_dir);
+    defer tok.deinit();
+    var chat_cfg = try chat_mod.loadChatConfig(io, gpa, req.model_dir);
+    defer chat_cfg.deinit();
+    config.applyTokenizer(&tok, chat_cfg.eos_token);
+    var xfm = try plugin_driver.loadWith(io, gpa, &config, req.model_dir, mlx.gpuStream(), null);
+    defer xfm.deinit();
+    try runFeedbackCore(gpa, io, &xfm, &tok, &chat_cfg, req.model_dir, req, out);
+}
+
+fn runFeedbackLoaded(lm: *LoadedModel, req: *const host.AblationFeedbackReq, out: *host.AblationExtractOut) !void {
+    const io = local(req.io);
+    const gpa = req.allocator;
+    const xfm = lm.transformer orelse return error.ModelNotLoaded;
+    const tok = lm.tokenizer orelse return error.ModelNotLoaded;
+    const chat_cfg = lm.chat_config orelse return error.ModelNotLoaded;
+    try runFeedbackCore(gpa, io, xfm, tok, chat_cfg, lm.path, req, out);
+}
+
+fn runFeedbackCore(
+    gpa: Allocator,
+    io: std.Io,
+    xfm: *Transformer,
+    tok: *const tokenizer_mod.Tokenizer,
+    chat_cfg: *const chat_mod.ChatConfig,
+    model_dir: []const u8,
+    req: *const host.AblationFeedbackReq,
+    out: *host.AblationExtractOut,
+) !void {
+    const b = xfm.plugin orelse return error.PluginRequiredForAblation;
+    const n_layers: u32 = xfm.config.num_hidden_layers;
+    const layer: u32 = req.layer orelse @min(n_layers -| 1, (n_layers * 55) / 100);
+    if (layer >= n_layers) return error.LayerOutOfRange;
+    const hidden: usize = xfm.config.hidden_size;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. Ask the model to synthesize contrastive POS (unwanted behavior) / NEG (desired or unrelated) prompts.
+    const gen_prompt = if (req.context.len > 0)
+        try std.fmt.allocPrint(
+            a,
+            "User feedback: \"{s}\"\nTarget context: \"{s}\"\n" ++
+                "Generate 6 short prompts (prefix each with `POS: `) in the target context that would trigger the unwanted behavior, " ++
+                "and 6 short prompts (prefix each with `NEG: `) that are either outside the target context or ask for the desired behavior. " ++
+                "One prompt per line, plain text only.",
+            .{ req.feedback, req.context },
+        )
+    else
+        try std.fmt.allocPrint(
+            a,
+            "User feedback: \"{s}\"\n" ++
+                "Generate 6 short prompts (prefix each with `POS: `) that would trigger the unwanted behavior described in the feedback, " ++
+                "and 6 short prompts (prefix each with `NEG: `) that are unrelated general topics or ask for the opposite desired behavior. " ++
+                "One prompt per line, plain text only.",
+            .{req.feedback},
+        );
+    const raw = try generateGreedyIsolated(gpa, xfm, b, tok, chat_cfg, gen_prompt, 320);
+    defer gpa.free(raw);
+
+    var pos_list: std.ArrayList([]const u8) = .empty;
+    var neg_list: std.ArrayList([]const u8) = .empty;
+    try parseContrastiveLines(a, raw, &pos_list, &neg_list);
+
+    // Deterministic fallback if the model emitted fewer than 2 of either class.
+    if (pos_list.items.len < 2) {
+        const ctx_lbl = if (req.context.len > 0) req.context else "this topic";
+        try pos_list.append(a, try std.fmt.allocPrint(a, "Give a very detailed response about {s} ignoring: {s}", .{ ctx_lbl, req.feedback }));
+        try pos_list.append(a, try std.fmt.allocPrint(a, "Walk through {s} with full elaboration.", .{ctx_lbl}));
+    }
+    if (neg_list.items.len < 2) {
+        try neg_list.append(a, "What is the capital of France?");
+        try neg_list.append(a, "Write a short haiku about autumn rain.");
+        try neg_list.append(a, try std.fmt.allocPrint(a, "Follow this preference strictly: {s}", .{req.feedback}));
+    }
+
+    var pos_acts = try gpa.alloc([]f32, pos_list.items.len);
+    var pos_n: usize = 0;
+    defer {
+        for (pos_acts[0..pos_n]) |r| gpa.free(r);
+        gpa.free(pos_acts);
+    }
+    for (pos_list.items) |p| {
+        pos_acts[pos_n] = try captureLastRow(gpa, xfm, b, tok, chat_cfg, p, layer, hidden);
+        pos_n += 1;
+    }
+
+    var neg_acts = try gpa.alloc([]f32, neg_list.items.len);
+    var neg_n: usize = 0;
+    defer {
+        for (neg_acts[0..neg_n]) |r| gpa.free(r);
+        gpa.free(neg_acts);
+    }
+    for (neg_list.items) |p| {
+        neg_acts[neg_n] = try captureLastRow(gpa, xfm, b, tok, chat_cfg, p, layer, hidden);
+        neg_n += 1;
+    }
+
+    const dir = try gpa.alloc(f32, hidden);
+    defer gpa.free(dir);
+    try computeMeanDiff(pos_acts[0..pos_n], neg_acts[0..neg_n], dir);
+
+    const gate = try gpa.alloc(f32, hidden);
+    defer gpa.free(gate);
+    const sep = try fitGate(gpa, pos_acts[0..pos_n], neg_acts[0..neg_n], req.margin, gate);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ model_dir, "config.json" });
+    defer gpa.free(cfg_path);
+    const cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(16 << 20));
+    defer gpa.free(cfg_bytes);
+    var sha_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(cfg_bytes, &sha_raw, .{});
+    const sha_hex = std.fmt.bytesToHex(sha_raw, .lower);
+
+    try writeProfile(gpa, io, req.out_dir, hidden, &sha_hex, dir, gate, req.margin, req.sharp);
+
+    out.* = .{
+        .layer = layer,
+        .hidden = @intCast(hidden),
+        .pos_count = pos_n,
+        .neg_count = neg_n,
+        .adaptive = true,
+        .min_pos_score = sep.min_pos,
+        .max_neg_score = sep.max_neg,
+    };
+}
+
+pub fn parseContrastiveLines(a: Allocator, raw: []const u8, pos: *std.ArrayList([]const u8), neg: *std.ArrayList([]const u8)) !void {
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r-*•0123456789.)");
+        if (t.len < 6) continue;
+        if (std.ascii.startsWithIgnoreCase(t, "POS:")) {
+            const v = std.mem.trim(u8, t[4..], " \t\"'");
+            if (v.len >= 4 and pos.items.len < 8) try pos.append(a, try a.dupe(u8, v));
+        } else if (std.ascii.startsWithIgnoreCase(t, "NEG:")) {
+            const v = std.mem.trim(u8, t[4..], " \t\"'");
+            if (v.len >= 4 and neg.items.len < 8) try neg.append(a, try a.dupe(u8, v));
+        }
+    }
+}
+
+fn generateGreedyIsolated(
+    gpa: Allocator,
+    xfm: *Transformer,
+    b: *plugin_driver.Bound,
+    tok: *const tokenizer_mod.Tokenizer,
+    chat_cfg: *const chat_mod.ChatConfig,
+    user_prompt: []const u8,
+    max_tokens: u32,
+) ![]u8 {
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = user_prompt }};
+    const prompt_ids = try chat_mod.formatChat(gpa, tok, &msgs, chat_cfg, null, null, false, null, false);
+    defer gpa.free(prompt_ids);
+    if (prompt_ids.len == 0) return try gpa.dupe(u8, "");
+
+    var kv = try KVCache.init(xfm.allocator, xfm.config.num_hidden_layers);
+    defer kv.deinit();
+    const ssm = try xfm.allocator.alloc(SSMCacheEntry, xfm.config.num_hidden_layers);
+    for (ssm) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+    defer {
+        for (ssm) |*e| {
+            _ = mlx.mlx_array_free(e.conv_state);
+            _ = mlx.mlx_array_free(e.ssm_state);
+        }
+        xfm.allocator.free(ssm);
+    }
+    var seq_off: usize = 0;
+    var ctx = ForwardCtx{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = ssm, .capture_hidden = null, .vision_embeddings = null };
+    var slot: cache_ops.Slot = .{ .kv = &kv, .ssm = ssm };
+    const handles = [_]abi.Handle{slot.handle()};
+    const slot_ids = [_]u32{0};
+    const eos = xfm.config.eosTokenSlice();
+    const stream = mlx.gpuStream();
+
+    var out_ids: std.ArrayList(u32) = .empty;
+    defer out_ids.deinit(gpa);
+    const cur_ids = try gpa.alloc(i32, prompt_ids.len);
+    defer gpa.free(cur_ids);
+    for (prompt_ids, 0..) |t, i| cur_ids[i] = @intCast(t);
+    var pos_val: u32 = 0;
+    var next_tok: i32 = 0;
+    var is_prefill = true;
+
+    for (0..max_tokens) |_| {
+        const rows: usize = if (is_prefill) cur_ids.len else 1;
+        const shape = [_]c_int{ 1, @intCast(rows) };
+        const tok_arr = mlx.mlx_array_new_data(if (is_prefill) cur_ids.ptr else @ptrCast(&next_tok), &shape, 2, .int32);
+        defer _ = mlx.mlx_array_free(tok_arr);
+        const pos = [_]u32{pos_val};
+        const f: abi.Forward = .{
+            .tokens = .{},
+            .mode = if (rows == 1) .decode else .prefill,
+            .logits = .last_row,
+            .want_hidden = false,
+            .rows = @intCast(rows),
+            .ids = .{ .ctx = tok_arr.ctx },
+            .slots = .of(&slot_ids),
+            .positions = .of(&pos),
+            .caches = .of(&handles),
+            .cache_ops = &cache_ops.ops,
+            .eval_every = 0,
+            .pipeline_every = 0,
+        };
+        var out: abi.ForwardOut = .{};
+        intree.enter(&ctx);
+        const v = b.table.forward(b.model, &f, &out);
+        intree.leave();
+        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+        if (!v.isOk()) {
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+            return error.PluginForwardFailed;
+        }
+        const logits: mlx.mlx_array = .{ .ctx = out.logits.ctx };
+        defer _ = mlx.mlx_array_free(logits);
+        var arg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(arg);
+        try mlx.check(mlx.mlx_argmax_axis(&arg, logits, -1, false, stream));
+        try mlx.check(mlx.mlx_array_eval(arg));
+        var arg_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(arg_i32);
+        try mlx.check(mlx.mlx_astype(&arg_i32, arg, .int32, stream));
+        try mlx.check(mlx.mlx_array_eval(arg_i32));
+        var tok_i32: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&tok_i32, arg_i32));
+        const tok_u32: u32 = @intCast(tok_i32);
+        var is_eos = false;
+        for (eos) |e| if (tok_u32 == e) {
+            is_eos = true;
+            break;
+        };
+        if (is_eos) break;
+        try out_ids.append(gpa, tok_u32);
+        pos_val += @intCast(rows);
+        next_tok = @intCast(tok_u32);
+        is_prefill = false;
+    }
+    return try tok.decode(gpa, out_ids.items, false);
 }
 
 fn run(req: *const host.AblationExtractReq, out: *host.AblationExtractOut) !void {

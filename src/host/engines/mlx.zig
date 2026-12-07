@@ -90,6 +90,8 @@ pub const Api = struct {
     install_admission_hooks: *const fn (bool) void,
     set_gen_yield: *const fn (bool) void,
     ablation_extract: *const fn (*const AblationExtractReq, *AblationExtractOut) Err,
+    ablation_feedback_loaded: *const fn (*LoadedModel, *const AblationFeedbackReq, *AblationExtractOut) Err,
+    ablation_feedback_offline: *const fn (*const AblationFeedbackReq, *AblationExtractOut) Err,
 };
 
 /// The offline single-prompt run's inputs.
@@ -223,6 +225,18 @@ pub const AblationExtractReq = struct {
     sharp: f32 = 16.0,
     positive: []const []const u8 = &.{},
     negative: []const []const u8 = &.{},
+};
+
+pub const AblationFeedbackReq = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8 = "",
+    out_dir: []const u8,
+    feedback: []const u8,
+    context: []const u8 = "",
+    layer: ?u32 = null,
+    margin: f32 = 0.5,
+    sharp: f32 = 16.0,
 };
 
 pub const AblationExtractOut = struct {

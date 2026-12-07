@@ -260,6 +260,13 @@ const apiReference = [
     description: N("Empty the record: every stored prompt and reply, as token ids (a read-only or held record refuses)"),
   },
   {
+    method: "POST",
+    path: "/v1/ablation/feedback",
+    description: N(
+      "Optional live adaptive ablation extraction from user feedback (requires --ablation-profiles, --ablation-key-file, --ablation-live, and X-Ablation-Key)",
+    ),
+  },
+  {
     method: "GET",
     path: "/v1/models",
     description: N(

@@ -64,6 +64,13 @@ each record (ids held, landing rates, whether it is writing or read-only);
 serves loopback requests only, unless the operator passed `--recall-shared`.
 It is OFF unless the operator started the server with the flag.
 
+
+## Adaptive Ablation Feedback (`--ablation-live`, optional)
+
+When started with `--ablation-profiles <dir> --ablation-key-file <path> --ablation-live`,
+authorized callers (`X-Ablation-Key`) can POST natural-language feedback to
+`POST /v1/ablation/feedback` (`{"profile":"<name>","feedback":"...","context":"..."}`)
+to extract and hot-reload an adaptive gated steering profile without touching model weights.
 ## Loading and memory
 
 - Any request names its model with `"model": "<id>"`. An unloaded model loads on

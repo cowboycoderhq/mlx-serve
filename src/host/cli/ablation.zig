@@ -11,21 +11,25 @@ const Allocator = std.mem.Allocator;
 
 pub const usage =
     \\usage: mlx-serve ablation extract <model-dir> --out <profile-dir> [options]
+    \\       mlx-serve ablation feedback <model-dir> --out <profile-dir> --feedback "<text>" [--context "<ctx>"] [--layer N] [--margin M] [--sharp S]
     \\
     \\  --out <dir>         Output directory for manifest.json + direction.safetensors (required)
     \\  --adaptive          Also fit a Living Weights gate vector so ablation fires only on matching prompts
+    \\  --feedback <text>   (feedback mode) Natural-language behavioral feedback (e.g. "be concise when explaining code")
+    \\  --context <text>    (feedback mode) Optional context description for the adaptive gate
     \\  --layer <N>         Layer index to capture (default: 55% depth)
     \\  --margin <M>        Adaptive gate margin (default: 0.5)
     \\  --sharp <S>         Adaptive gate sigmoid sharpness (default: 16.0)
-    \\  --positive <file>   Newline-delimited positive prompts (default: built-in refusal set)
-    \\  --negative <file>   Newline-delimited negative prompts (default: built-in harmless set)
+    \\  --positive <file>   (extract mode) Newline-delimited positive prompts (default: built-in refusal set)
+    \\  --negative <file>   (extract mode) Newline-delimited negative prompts (default: built-in harmless set)
 ;
 
 pub fn cmdAblation(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
-    if (args.len < 2 or !std.mem.eql(u8, args[0], "extract")) {
+    if (args.len < 2 or (!std.mem.eql(u8, args[0], "extract") and !std.mem.eql(u8, args[0], "feedback"))) {
         log.err("{s}\n", .{usage});
         return error.InvalidArguments;
     }
+    const is_feedback = std.mem.eql(u8, args[0], "feedback");
     const model_dir = args[1];
     var out_dir: ?[]const u8 = null;
     var adaptive = false;
@@ -34,6 +38,8 @@ pub fn cmdAblation(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
     var sharp: f32 = 16.0;
     var pos_file: ?[]const u8 = null;
     var neg_file: ?[]const u8 = null;
+    var feedback: ?[]const u8 = null;
+    var context: []const u8 = "";
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -54,6 +60,12 @@ pub fn cmdAblation(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--positive") and i + 1 < args.len) {
             i += 1;
             pos_file = args[i];
+        } else if (std.mem.eql(u8, args[i], "--feedback") and i + 1 < args.len) {
+            i += 1;
+            feedback = args[i];
+        } else if (std.mem.eql(u8, args[i], "--context") and i + 1 < args.len) {
+            i += 1;
+            context = args[i];
         } else if (std.mem.eql(u8, args[i], "--negative") and i + 1 < args.len) {
             i += 1;
             neg_file = args[i];
@@ -75,24 +87,45 @@ pub fn cmdAblation(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
     const pos = if (pos_file) |p| try readLines(a, io, p) else &[_][]const u8{};
     const neg = if (neg_file) |p| try readLines(a, io, p) else &[_][]const u8{};
 
-    const req: mlx_engine.AblationExtractReq = .{
-        .io = io,
-        .allocator = gpa,
-        .model_dir = model_dir,
-        .out_dir = dst,
-        .adaptive = adaptive,
-        .layer = layer,
-        .margin = margin,
-        .sharp = sharp,
-        .positive = pos,
-        .negative = neg,
-    };
     var out: mlx_engine.AblationExtractOut = .{};
-    if (mlx_engine.api().ablation_extract(&req, &out)) |err_name| {
-        log.err("ablation extract failed: {s}\n", .{err_name});
-        return error.AblationExtractFailed;
+    if (is_feedback) {
+        const fb = feedback orelse {
+            log.err("ablation feedback: --feedback <text> is required\n{s}\n", .{usage});
+            return error.InvalidArguments;
+        };
+        const req: mlx_engine.AblationFeedbackReq = .{
+            .io = io,
+            .allocator = gpa,
+            .model_dir = model_dir,
+            .out_dir = dst,
+            .feedback = fb,
+            .context = context,
+            .layer = layer,
+            .margin = margin,
+            .sharp = sharp,
+        };
+        if (mlx_engine.api().ablation_feedback_offline(&req, &out)) |err_name| {
+            log.err("ablation feedback failed: {s}\n", .{err_name});
+            return error.AblationExtractFailed;
+        }
+    } else {
+        const req: mlx_engine.AblationExtractReq = .{
+            .io = io,
+            .allocator = gpa,
+            .model_dir = model_dir,
+            .out_dir = dst,
+            .adaptive = adaptive,
+            .layer = layer,
+            .margin = margin,
+            .sharp = sharp,
+            .positive = pos,
+            .negative = neg,
+        };
+        if (mlx_engine.api().ablation_extract(&req, &out)) |err_name| {
+            log.err("ablation extract failed: {s}\n", .{err_name});
+            return error.AblationExtractFailed;
+        }
     }
-
     var buf: [512]u8 = undefined;
     var w = std.Io.File.stdout().writerStreaming(io, &buf);
     try w.interface.print(

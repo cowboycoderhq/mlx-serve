@@ -121,6 +121,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/props",
     "/tokenize",
     "/v1/3d/generations",
+    "/v1/ablation/feedback",
     "/v1/audio/music-generations",
     "/v1/audio/sound-generations",
     "/v1/audio/speech",
@@ -496,6 +497,14 @@ pub fn handleConnection(
             return;
         }
         try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET or DELETE /v1/recall", 405);
+        return;
+    }
+    if (isRoute(path, "/v1/ablation/feedback")) {
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "POST /v1/ablation/feedback", 405);
+            return;
+        }
+        try @import("../api/ablation.zig").handleFeedback(allocator, stream, request_body);
         return;
     }
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/models/rescan")) {

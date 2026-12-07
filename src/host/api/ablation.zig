@@ -9,6 +9,14 @@ const Request = @import("../../sdk/request/ablation.zig").Request;
 const Conn = @import("../http/conn.zig").Conn;
 const http_server = @import("../http/server.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
+const respond = @import("../http/respond.zig");
+const errors = @import("../http/errors.zig");
+const mlx_engine = @import("../engines/mlx.zig");
+const GenRequest = @import("../gpu_thread/requests.zig").GenRequest;
+
+pub const MAX_PROFILE_LEN: usize = 64;
+pub const MAX_FEEDBACK_BYTES: usize = 1024;
+pub const MAX_CONTEXT_BYTES: usize = 1024;
 
 const manifest_format = "mlx-serve-ablation";
 const manifest_version = 1;
@@ -35,11 +43,16 @@ pub const Profile = struct {
     refused: ?[]const u8 = null,
 };
 
-/// The profiles and the key digest, read once at launch and never written after.
+/// The profiles and the key digest. Read at launch; when `--ablation-live` is set, new/updated
+/// profiles from `POST /v1/ablation/feedback` are appended into `arena` under `mu` (old slices
+/// remain valid for any in-flight request).
 pub const Set = struct {
     arena: std.heap.ArenaAllocator,
     profiles: []Profile,
     key_digest: [32]u8,
+    profiles_dir: []const u8 = "",
+    live_enabled: bool = false,
+    mu: std.Io.Mutex = .init,
 
     pub fn deinit(self: *Set) void {
         self.arena.deinit();
@@ -48,6 +61,32 @@ pub const Set = struct {
     pub fn find(self: *const Set, name: []const u8) ?*const Profile {
         for (self.profiles) |*p| if (std.mem.eql(u8, p.name, name)) return p;
         return null;
+    }
+
+    /// Hot-reload one profile directory `<profiles_dir>/<name>` into this Set under `mu`.
+    pub fn upsertProfile(self: *Set, io: std.Io, name: []const u8) !*const Profile {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const a = self.arena.allocator();
+        const sub_path = try std.fs.path.join(a, &.{ self.profiles_dir, name });
+        var sub = try std.Io.Dir.cwd().openDir(io, sub_path, .{});
+        defer sub.close(io);
+        const manifest = try sub.readFileAlloc(io, "manifest.json", a, .limited(1 << 16));
+        const tensor = try sub.readFileAlloc(io, "direction.safetensors", a, .limited(64 << 20));
+        const dup_name = try a.dupe(u8, name);
+        const parsed = try parseProfile(a, dup_name, manifest, tensor);
+        if (parsed.refused != null) return error.ProfileRefused;
+        for (self.profiles) |*p| {
+            if (std.mem.eql(u8, p.name, name)) {
+                p.* = parsed;
+                return p;
+            }
+        }
+        const next = try a.alloc(Profile, self.profiles.len + 1);
+        @memcpy(next[0..self.profiles.len], self.profiles);
+        next[self.profiles.len] = parsed;
+        self.profiles = next;
+        return &self.profiles[self.profiles.len - 1];
     }
 
     /// Whether `presented` is the key: sha256 digests compared in constant time, so neither length nor content leaks.
@@ -87,6 +126,7 @@ pub fn launch(gpa: std.mem.Allocator, io: std.Io, profiles_dir: ?[]const u8, key
         log.err("[ablation] profiles directory {s} is unreadable\n", .{profiles_dir.?});
         return error.AblationProfilesUnreadable;
     };
+    set.profiles_dir = set.arena.allocator().dupe(u8, profiles_dir.?) catch return error.OutOfMemory;
     var usable: usize = 0;
     for (set.profiles) |p| {
         if (p.refused) |why| log.err("[ablation] profile '{s}' refused: {s}\n", .{ p.name, why }) else usable += 1;
@@ -411,6 +451,176 @@ pub fn bodyNamesAblation(a: std.mem.Allocator, body: []const u8) bool {
 pub fn refuseOnSurface(root: std.json.ObjectMap) ?Refusal {
     if (root.get("ablation") == null) return null;
     return bad("ablation is served on /v1/chat/completions and /v1/completions only").refused;
+}
+
+/// Safe profile directory name: 1..64 ASCII `[a-zA-Z0-9_-]` (no path traversal).
+pub fn isValidProfileName(name: []const u8) bool {
+    if (name.len == 0 or name.len > MAX_PROFILE_LEN) return false;
+    for (name) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+const FeedbackJob = struct {
+    lm: *LoadedModel,
+    req: *const mlx_engine.AblationFeedbackReq,
+    out: *mlx_engine.AblationExtractOut,
+    err_name: ?[]const u8 = null,
+
+    fn run(ctx_ptr: *anyopaque) void {
+        const self: *FeedbackJob = @ptrCast(@alignCast(ctx_ptr));
+        self.err_name = mlx_engine.api().ablation_feedback_loaded(self.lm, self.req, self.out);
+    }
+};
+
+/// `POST /v1/ablation/feedback` — optional live adaptive profile extraction from user feedback.
+/// Off unless `--ablation-live` is passed alongside `--ablation-profiles` and `--ablation-key-file`.
+/// Runs strictly on the inference thread via `GenRequest` on the already-loaded model, writes only to
+/// `<profiles_dir>/<profile>/`, and hot-reloads the profile into `http_server.g_ablation`.
+pub fn handleFeedback(allocator: std.mem.Allocator, stream: *Conn, request_body: []const u8) !void {
+    const set = if (http_server.g_ablation) |*s| s else {
+        try errors.sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "ablation is not enabled on this server", 403);
+        return;
+    };
+    if (!set.live_enabled) {
+        try errors.sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "live ablation feedback is off; start server with --ablation-live", 403);
+        return;
+    }
+    const key = stream.ablation_key orelse {
+        try errors.sendErrorResponse(allocator, stream, "401 Unauthorized", "unauthorized", "ablation key missing (X-Ablation-Key header)", 401);
+        return;
+    };
+    if (!set.keyMatches(key)) {
+        try errors.sendErrorResponse(allocator, stream, "401 Unauthorized", "unauthorized", "ablation key rejected", 401);
+        return;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, request_body, .{}) catch {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "request body must be valid JSON", 400);
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "request body must be a JSON object", 400);
+        return;
+    }
+    const obj = parsed.value.object;
+
+    const prof_v = obj.get("profile") orelse {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "missing required field 'profile'", 400);
+        return;
+    };
+    if (prof_v != .string or !isValidProfileName(prof_v.string)) {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'profile' must be 1..64 chars of [a-zA-Z0-9_-]", 400);
+        return;
+    }
+    const fb_v = obj.get("feedback") orelse {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "missing required field 'feedback'", 400);
+        return;
+    };
+    if (fb_v != .string or std.mem.trim(u8, fb_v.string, " \t\r\n").len == 0 or fb_v.string.len > MAX_FEEDBACK_BYTES) {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'feedback' must be a non-empty string <= 1024 bytes", 400);
+        return;
+    }
+    var context: []const u8 = "";
+    if (obj.get("context")) |cv| {
+        if (cv != .string or cv.string.len > MAX_CONTEXT_BYTES) {
+            try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'context' must be a string <= 1024 bytes", 400);
+            return;
+        }
+        context = cv.string;
+    }
+    var margin: f32 = 0.5;
+    if (obj.get("margin")) |mv| {
+        const m: f32 = switch (mv) {
+            .float => |f| @floatCast(f),
+            .integer => |i| @floatFromInt(i),
+            else => -1,
+        };
+        if (!(m >= 0 and m <= 4.0)) {
+            try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'margin' must be in [0, 4]", 400);
+            return;
+        }
+        margin = m;
+    }
+    var sharp: f32 = 16.0;
+    if (obj.get("sharp")) |sv| {
+        const sh: f32 = switch (sv) {
+            .float => |f| @floatCast(f),
+            .integer => |i| @floatFromInt(i),
+            else => -1,
+        };
+        if (!(sh >= 1.0 and sh <= 64.0)) {
+            try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request", "'sharp' must be in [1, 64]", 400);
+            return;
+        }
+        sharp = sh;
+    }
+    const req_model: []const u8 = if (obj.get("model")) |mv| (if (mv == .string) mv.string else "") else "";
+
+    const sch = http_server.launch().global_scheduler orelse {
+        try errors.sendErrorResponse(allocator, stream, "503 Service Unavailable", "scheduler_unavailable", "inference scheduler is not running", 503);
+        return;
+    };
+    const lm = sch.ensureLoaded(req_model) catch |e| {
+        try errors.sendEnsureLoadedError(allocator, stream, sch, req_model, e);
+        return;
+    };
+    defer sch.release(lm);
+    const cfg = lm.config orelse {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "unsupported_model", "this model does not serve ablation", 400);
+        return;
+    };
+    const serves = if (cfg.plugin) |pb| pb.parsed.caps.ablation else false;
+    if (!serves) {
+        try errors.sendErrorResponse(allocator, stream, "400 Bad Request", "unsupported_model", "this model does not serve ablation", 400);
+        return;
+    }
+
+    const out_dir = try std.fs.path.join(allocator, &.{ set.profiles_dir, prof_v.string });
+    defer allocator.free(out_dir);
+
+    const req: mlx_engine.AblationFeedbackReq = .{
+        .io = stream.io,
+        .allocator = allocator,
+        .model_dir = lm.path,
+        .out_dir = out_dir,
+        .feedback = fb_v.string,
+        .context = context,
+        .margin = margin,
+        .sharp = sharp,
+    };
+    var out: mlx_engine.AblationExtractOut = .{};
+    var job: FeedbackJob = .{ .lm = lm, .req = &req, .out = &out };
+    var gen_req: GenRequest = .{
+        .ctx = &job,
+        .run = FeedbackJob.run,
+        .model = lm,
+        .peak_bytes = (lm.bytes_on_disk orelse 0) + (512 << 20),
+    };
+    sch.runGeneration(&gen_req) catch |e| {
+        try errors.sendErrorResponse(allocator, stream, "500 Internal Server Error", "extract_failed", @errorName(e), 500);
+        return;
+    };
+    if (job.err_name) |err_name| {
+        try errors.sendErrorResponse(allocator, stream, "500 Internal Server Error", "extract_failed", err_name, 500);
+        return;
+    }
+
+    _ = set.upsertProfile(stream.io, prof_v.string) catch {
+        try errors.sendErrorResponse(allocator, stream, "500 Internal Server Error", "reload_failed", "extracted profile could not be hot-reloaded", 500);
+        return;
+    };
+
+    var buf: [384]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &buf,
+        "{{\"profile\":\"{s}\",\"active\":true,\"adaptive\":true,\"layer\":{d},\"hidden\":{d},\"pos_count\":{d},\"neg_count\":{d},\"min_pos_score\":{d:.3},\"max_neg_score\":{d:.3}}}",
+        .{ prof_v.string, out.layer, out.hidden, out.pos_count, out.neg_count, out.min_pos_score, out.max_neg_score },
+    ) catch "{\"active\":true}";
+    try respond.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 // ── tests ──
