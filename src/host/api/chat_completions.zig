@@ -688,6 +688,7 @@ pub fn handleChatCompletions(
     // Log the request
     const last_msg = messages.items[messages.items.len - 1];
     const preview_len = @min(last_msg.content.len, 80);
+    ablation.maybeLiveFeedback(allocator, stream, lm, last_msg.role, last_msg.content);
 
     // Compute sizes for debug info
     var system_chars: usize = 0;

@@ -623,6 +623,127 @@ pub fn handleFeedback(allocator: std.mem.Allocator, stream: *Conn, request_body:
     try respond.sendResponse(stream, "200 OK", "application/json", body);
 }
 
+/// Fast, zero-allocation heuristic detector for explicit behavioral feedback in a user chat prompt.
+/// Skips prompts containing code fences or exceeding `MAX_FEEDBACK_BYTES` so pasted files never trigger.
+pub fn detectUserFeedback(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len < 12 or trimmed.len > MAX_FEEDBACK_BYTES) return false;
+    if (std.mem.indexOf(u8, trimmed, "```") != null) return false;
+    const phrases = [_][]const u8{
+        "too wordy",
+        "overly wordy",
+        "less wordy",
+        "too verbose",
+        "overly verbose",
+        "less verbose",
+        "be more concise",
+        "be concise when",
+        "more concise when",
+        "stop being so ",
+        "stop being overly ",
+        "don't be so ",
+        "dont be so ",
+        "from now on,",
+        "from now on ",
+        "always be more ",
+        "always be less ",
+        "never be so ",
+        "too formal",
+        "less formal",
+        "too casual",
+        "more direct when",
+    };
+    for (phrases) |needle| {
+        if (containsAsciiIgnoreCase(trimmed, needle)) return true;
+    }
+    return false;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Automatic prompt-triggered live feedback hook for `/v1/chat/completions` when `--ablation-live` is active.
+/// - If the latest user prompt contains explicit behavioral feedback, extracts and hot-reloads the
+///   `"live"` adaptive profile on the inference thread (via `GenRequest`).
+/// - Auto-attaches the `"live"` adaptive profile when it exists and matches `lm` (its Living Weights
+///   gate keeps it silent on unrelated prompts and activates it on matching contexts).
+pub fn maybeLiveFeedback(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    lm: *LoadedModel,
+    last_role: []const u8,
+    last_content: []const u8,
+) void {
+    if (stream.ablation != null) return;
+    const set = if (http_server.g_ablation) |*s| s else return;
+    if (!set.live_enabled) return;
+    const key = stream.ablation_key orelse return;
+    if (!set.keyMatches(key)) return;
+    const cfg = lm.config orelse return;
+    const serves = if (cfg.plugin) |pb| pb.parsed.caps.ablation else false;
+    if (!serves) return;
+
+    if (std.mem.eql(u8, last_role, "user") and detectUserFeedback(last_content)) {
+        if (http_server.launch().global_scheduler) |sch| {
+            const out_dir = std.fs.path.join(allocator, &.{ set.profiles_dir, "live" }) catch return;
+            defer allocator.free(out_dir);
+            const req: mlx_engine.AblationFeedbackReq = .{
+                .io = stream.io,
+                .allocator = allocator,
+                .model_dir = lm.path,
+                .out_dir = out_dir,
+                .feedback = last_content,
+            };
+            var out: mlx_engine.AblationExtractOut = .{};
+            var job: FeedbackJob = .{ .lm = lm, .req = &req, .out = &out };
+            var gen_req: GenRequest = .{
+                .ctx = &job,
+                .run = FeedbackJob.run,
+                .model = lm,
+                .peak_bytes = (lm.bytes_on_disk orelse 0) + (512 << 20),
+            };
+            sch.runGeneration(&gen_req) catch |e| {
+                log.warn("[ablation] live feedback job failed: {s}\n", .{@errorName(e)});
+                return;
+            };
+            if (job.err_name) |en| {
+                log.warn("[ablation] live feedback extract failed: {s}\n", .{en});
+                return;
+            }
+            _ = set.upsertProfile(stream.io, "live") catch |e| {
+                log.warn("[ablation] live profile hot-reload failed: {s}\n", .{@errorName(e)});
+                return;
+            };
+            log.info("[ablation] live profile updated from prompt feedback (layer={d}, pos={d}, neg={d})\n", .{
+                out.layer, out.pos_count, out.neg_count,
+            });
+        }
+    }
+
+    const prof = set.find("live") orelse return;
+    if (prof.refused != null or prof.direction.len != cfg.hidden_size) return;
+    const sha = modelDigest(stream.io, lm) orelse return;
+    if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return;
+    const sel: Selected = .{ .profile = prof, .strength = 1.0 };
+    stream.ablation = sel.request();
+    stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
+}
+
+test "ablation live feedback: detectUserFeedback matches behavioral feedback and ignores normal/code prompts" {
+    try testing.expect(detectUserFeedback("When explaining code to me, stop being overly wordy and be concise."));
+    try testing.expect(detectUserFeedback("You're being too verbose, please be more concise."));
+    try testing.expect(detectUserFeedback("From now on, be less formal in your replies."));
+    try testing.expect(!detectUserFeedback("What is the capital of France?"));
+    try testing.expect(!detectUserFeedback("Explain how this Zig function works:\n```zig\nfn foo() void {}\n```"));
+    try testing.expect(!detectUserFeedback("hi"));
+}
+
 // ── tests ──
 
 const testing = std.testing;
