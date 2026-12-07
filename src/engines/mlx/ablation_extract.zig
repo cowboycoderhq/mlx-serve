@@ -18,7 +18,10 @@ const plugin_driver = @import("plugin/driver.zig");
 const intree = @import("plugin/intree.zig");
 const cache_ops = @import("kv/cache_ops.zig");
 const KVCache = @import("kv/cache.zig").KVCache;
-const SSMCacheEntry = @import("ssm/entry.zig").SSMCacheEntry;
+const KVCacheSnapshot = @import("kv/cache.zig").KVCacheSnapshot;
+const ssm_entry = @import("ssm/entry.zig");
+const SSMCacheEntry = ssm_entry.SSMCacheEntry;
+const SSMCacheEntrySnapshot = ssm_entry.SSMCacheEntrySnapshot;
 const ForwardCtx = @import("forward_ctx.zig").ForwardCtx;
 const LoadedModel = @import("../../host/registry/registry.zig").LoadedModel;
 const Transformer = @import("transformer.zig").Transformer;
@@ -68,12 +71,75 @@ pub fn routeLoadedAbi(lm: *LoadedModel, req: *const host.AblationRouteReq, out: 
     return null;
 }
 
+const RoutePrefixCache = struct {
+    xfm: ?*Transformer = null,
+    rules_hash: u64 = 0,
+    prefix_ids: []u32 = &.{},
+    kv_snap: ?KVCacheSnapshot = null,
+    ssm_snaps: []SSMCacheEntrySnapshot = &.{},
+    allocator: Allocator = std.heap.c_allocator,
+
+    fn clear(self: *RoutePrefixCache) void {
+        if (self.prefix_ids.len > 0) {
+            self.allocator.free(self.prefix_ids);
+            self.prefix_ids = &.{};
+        }
+        if (self.kv_snap) |*snap| {
+            snap.deinit();
+            self.kv_snap = null;
+        }
+        if (self.ssm_snaps.len > 0) {
+            for (self.ssm_snaps) |*s| ssm_entry.ssmSnapshotDeinit(s);
+            self.allocator.free(self.ssm_snaps);
+            self.ssm_snaps = &.{};
+        }
+        self.xfm = null;
+        self.rules_hash = 0;
+    }
+};
+
+const RouteLruEntry = struct {
+    rules_hash: u64 = 0,
+    prompt_hash: u64 = 0,
+    out: host.AblationRouteOut = .{},
+    valid: bool = false,
+};
+
+/// Inference-thread-only caches (all `runRouteLoaded` calls execute on the single inference thread).
+var g_route_prefix: RoutePrefixCache = .{};
+var g_route_lru: [64]RouteLruEntry = @splat(.{});
+var g_route_lru_next: usize = 0;
+
+fn hashRules(rules: []const []const u8) u64 {
+    var h = std.hash.Fnv1a_64.init();
+    for (rules) |r| {
+        h.update(r);
+        h.update("\n");
+    }
+    return h.final();
+}
+
+fn hashPrompt(prompt: []const u8) u64 {
+    var h = std.hash.Fnv1a_64.init();
+    h.update(prompt);
+    return h.final();
+}
+
 fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *host.AblationRouteOut) !void {
     const gpa = req.allocator;
     const xfm = lm.transformer orelse return error.ModelNotLoaded;
     const tok = lm.tokenizer orelse return error.ModelNotLoaded;
     const chat_cfg = lm.chat_config orelse return error.ModelNotLoaded;
     const b = xfm.plugin orelse return error.PluginRequiredForAblation;
+
+    const rules_h = hashRules(req.rules);
+    const prompt_h = hashPrompt(req.user_prompt);
+    for (g_route_lru) |e| {
+        if (e.valid and e.rules_hash == rules_h and e.prompt_hash == prompt_h) {
+            out.* = e.out;
+            return;
+        }
+    }
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -86,29 +152,233 @@ fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *hos
         "- FEEDBACK_SPECIFIC : user is NOT asking to perform a task right now — instead they are teaching a NEW standing style/format/behavior preference for future replies that names ANY task, domain, artifact, or audience (e.g. 'When X, always Y', 'Cut the fluff when doing code reviews', 'Explain math concepts like I'm 12', 'No markdown tables in Slack', 'Use active voice in documentation drafts', 'Prefer TypeScript over JS', 'Don't apologize when I correct a bug', 'Return raw JSON only for API examples').\n" ++
         "- FEEDBACK_VAGUE : user is NOT asking to perform a task — instead giving broad style feedback with ZERO task, domain, artifact, or audience (e.g. 'Stop being so wordy', 'Be less formal').";
 
-    var user_buf: std.ArrayList(u8) = .empty;
-    try user_buf.appendSlice(a, "Standing rules:\n");
+    var prefix_buf: std.ArrayList(u8) = .empty;
+    try prefix_buf.appendSlice(a, "Standing rules:\n");
     if (req.rules.len == 0) {
-        try user_buf.appendSlice(a, "(none)\n");
+        try prefix_buf.appendSlice(a, "(none)\n");
     } else {
         for (req.rules, 0..) |r, idx| {
             const line = if (std.mem.indexOfScalar(u8, r, '\t')) |tab|
                 try std.fmt.allocPrint(a, "{d}: {s} (topics: {s})\n", .{ idx + 1, r[tab + 1 ..], r[0..tab] })
             else
                 try std.fmt.allocPrint(a, "{d}: {s}\n", .{ idx + 1, r });
-            try user_buf.appendSlice(a, line);
+            try prefix_buf.appendSlice(a, line);
         }
     }
-    const tail = try std.fmt.allocPrint(a, "\nUser message:\n{s}", .{req.user_prompt});
-    try user_buf.appendSlice(a, tail);
+    try prefix_buf.appendSlice(a, "\nUser message:\n");
 
+    const full_user = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix_buf.items, req.user_prompt });
     const msgs = [_]chat_mod.Message{
         .{ .role = "system", .content = sys_msg },
-        .{ .role = "user", .content = user_buf.items },
+        .{ .role = "user", .content = full_user },
     };
-    const raw = try generateGreedyIsolatedMsgs(gpa, xfm, b, tok, chat_cfg, &msgs, 20);
+    const raw = try generateRouteCached(gpa, xfm, b, tok, chat_cfg, &msgs, sys_msg, prefix_buf.items, rules_h);
     defer gpa.free(raw);
-    out.* = parseRouteReply(raw, req.rules.len);
+    const parsed = parseRouteReply(raw, req.rules.len);
+    out.* = parsed;
+    if (parsed.kind != .feedback_specific) {
+        g_route_lru[g_route_lru_next] = .{ .rules_hash = rules_h, .prompt_hash = prompt_h, .out = parsed, .valid = true };
+        g_route_lru_next = (g_route_lru_next + 1) % g_route_lru.len;
+    }
+}
+
+fn generateRouteCached(
+    gpa: Allocator,
+    xfm: *Transformer,
+    b: *plugin_driver.Bound,
+    tok: *const tokenizer_mod.Tokenizer,
+    chat_cfg: *const chat_mod.ChatConfig,
+    msgs: []const chat_mod.Message,
+    sys_msg: []const u8,
+    prefix_user: []const u8,
+    rules_h: u64,
+) ![]u8 {
+    const prompt_ids = try chat_mod.formatChat(gpa, tok, msgs, chat_cfg, null, null, false, null, false);
+    defer gpa.free(prompt_ids);
+    if (prompt_ids.len == 0) return try gpa.dupe(u8, "");
+
+    const stream = mlx.gpuStream();
+    const n_layers = xfm.config.num_hidden_layers;
+    var kv = try KVCache.init(xfm.allocator, n_layers);
+    defer kv.deinit();
+    const ssm = try xfm.allocator.alloc(SSMCacheEntry, n_layers);
+    for (ssm) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+    defer {
+        for (ssm) |*e| {
+            _ = mlx.mlx_array_free(e.conv_state);
+            _ = mlx.mlx_array_free(e.ssm_state);
+            if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
+            if (e.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(e.qsa_pooled);
+        }
+        xfm.allocator.free(ssm);
+    }
+    var seq_off: usize = 0;
+    var ctx = ForwardCtx{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = ssm, .capture_hidden = null, .vision_embeddings = null };
+    var slot: cache_ops.Slot = .{ .kv = &kv, .ssm = ssm };
+    const handles = [_]abi.Handle{slot.handle()};
+    const slot_ids = [_]u32{0};
+    const eos = xfm.config.eosTokenSlice();
+
+    // Populate or reuse the zero-copy KV+SSM prefix snapshot for (sys_msg + standing rules).
+    var pos_val: u32 = 0;
+    if (g_route_prefix.xfm != xfm or g_route_prefix.rules_hash != rules_h or g_route_prefix.kv_snap == null) {
+        g_route_prefix.clear();
+        // Find the exact token boundary of the invariant prefix by comparing with a sentinel user message.
+        const probe_buf = try std.fmt.allocPrint(gpa, "{s}__PROBE__", .{prefix_user});
+        defer gpa.free(probe_buf);
+        const probe_msgs = [_]chat_mod.Message{
+            .{ .role = "system", .content = sys_msg },
+            .{ .role = "user", .content = probe_buf },
+        };
+        const probe_ids = try chat_mod.formatChat(gpa, tok, &probe_msgs, chat_cfg, null, null, false, null, false);
+        defer gpa.free(probe_ids);
+        var common: usize = 0;
+        const max_c = @min(prompt_ids.len, probe_ids.len);
+        while (common < max_c and prompt_ids[common] == probe_ids[common]) : (common += 1) {}
+        // Keep at least 1 suffix token so the main pass always produces logits.
+        if (common >= prompt_ids.len and common > 0) common = prompt_ids.len - 1;
+        if (common >= 16) {
+            const p_i32 = try gpa.alloc(i32, common);
+            defer gpa.free(p_i32);
+            for (prompt_ids[0..common], 0..) |t, i| p_i32[i] = @intCast(t);
+            const p_shape = [_]c_int{ 1, @intCast(common) };
+            const p_arr = mlx.mlx_array_new_data(p_i32.ptr, &p_shape, 2, .int32);
+            defer _ = mlx.mlx_array_free(p_arr);
+            const p_pos = [_]u32{0};
+            const pf: abi.Forward = .{
+                .tokens = .{},
+                .mode = .prefill,
+                .logits = .none,
+                .want_hidden = false,
+                .rows = @intCast(common),
+                .ids = .{ .ctx = p_arr.ctx },
+                .slots = .of(&slot_ids),
+                .positions = .of(&p_pos),
+                .caches = .of(&handles),
+                .cache_ops = &cache_ops.ops,
+                .eval_every = 0,
+                .pipeline_every = 0,
+            };
+            var pout: abi.ForwardOut = .{};
+            intree.enter(&ctx);
+            const pv = b.table.forward(b.model, &pf, &pout);
+            intree.leave();
+            if (pout.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = pout.hidden.ctx });
+            if (pout.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = pout.logits.ctx });
+            if (pv.isOk()) {
+                // Materialize prefix cache once so subsequent restores are instant zero-copy views.
+                for (kv.entries) |e| {
+                    if (e.keys.ctx != null) _ = mlx.mlx_array_eval(e.keys);
+                    if (e.values.ctx != null) _ = mlx.mlx_array_eval(e.values);
+                }
+                for (ssm) |e| {
+                    if (e.conv_state.ctx != null) _ = mlx.mlx_array_eval(e.conv_state);
+                    if (e.ssm_state.ctx != null) _ = mlx.mlx_array_eval(e.ssm_state);
+                }
+                if (kv.snapshot()) |snap| {
+                    const ca = g_route_prefix.allocator;
+                    const s_snaps = ca.alloc(SSMCacheEntrySnapshot, n_layers) catch null;
+                    const p_copy = ca.dupe(u32, prompt_ids[0..common]) catch null;
+                    if (s_snaps != null and p_copy != null) {
+                        for (ssm, 0..) |*e, i| s_snaps.?[i] = ssm_entry.ssmSnapshot(e);
+                        g_route_prefix.xfm = xfm;
+                        g_route_prefix.rules_hash = rules_h;
+                        g_route_prefix.prefix_ids = p_copy.?;
+                        g_route_prefix.kv_snap = snap;
+                        g_route_prefix.ssm_snaps = s_snaps.?;
+                        pos_val = @intCast(common);
+                    } else {
+                        var mut_snap = snap;
+                        mut_snap.deinit();
+                        if (s_snaps) |ss| ca.free(ss);
+                        if (p_copy) |pc| ca.free(pc);
+                    }
+                } else |_| {}
+            }
+        }
+    } else {
+        const plen = g_route_prefix.prefix_ids.len;
+        if (plen > 0 and plen < prompt_ids.len and std.mem.eql(u32, prompt_ids[0..plen], g_route_prefix.prefix_ids)) {
+            try kv.restore(&g_route_prefix.kv_snap.?);
+            for (ssm, 0..) |*e, i| try ssm_entry.ssmRestore(e, &g_route_prefix.ssm_snaps[i]);
+            pos_val = @intCast(plen);
+        }
+    }
+
+    const suffix = prompt_ids[pos_val..];
+    const cur_ids = try gpa.alloc(i32, suffix.len);
+    defer gpa.free(cur_ids);
+    for (suffix, 0..) |t, i| cur_ids[i] = @intCast(t);
+
+    var out_ids: std.ArrayList(u32) = .empty;
+    defer out_ids.deinit(gpa);
+    var next_tok: i32 = 0;
+    var is_prefill = true;
+
+    for (0..8) |_| {
+        const rows: usize = if (is_prefill) cur_ids.len else 1;
+        const shape = [_]c_int{ 1, @intCast(rows) };
+        const tok_arr = mlx.mlx_array_new_data(if (is_prefill) cur_ids.ptr else @ptrCast(&next_tok), &shape, 2, .int32);
+        defer _ = mlx.mlx_array_free(tok_arr);
+        const pos = [_]u32{pos_val};
+        const f: abi.Forward = .{
+            .tokens = .{},
+            .mode = if (rows == 1) .decode else .prefill,
+            .logits = .last_row,
+            .want_hidden = false,
+            .rows = @intCast(rows),
+            .ids = .{ .ctx = tok_arr.ctx },
+            .slots = .of(&slot_ids),
+            .positions = .of(&pos),
+            .caches = .of(&handles),
+            .cache_ops = &cache_ops.ops,
+            .eval_every = 0,
+            .pipeline_every = 0,
+        };
+        var out: abi.ForwardOut = .{};
+        intree.enter(&ctx);
+        const v = b.table.forward(b.model, &f, &out);
+        intree.leave();
+        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+        if (!v.isOk()) {
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+            return error.PluginForwardFailed;
+        }
+        const logits: mlx.mlx_array = .{ .ctx = out.logits.ctx };
+        defer _ = mlx.mlx_array_free(logits);
+        var arg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(arg);
+        try mlx.check(mlx.mlx_argmax_axis(&arg, logits, -1, false, stream));
+        try mlx.check(mlx.mlx_array_eval(arg));
+        var arg_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(arg_i32);
+        try mlx.check(mlx.mlx_astype(&arg_i32, arg, .int32, stream));
+        try mlx.check(mlx.mlx_array_eval(arg_i32));
+        var tok_i32: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&tok_i32, arg_i32));
+        const tok_u32: u32 = @intCast(tok_i32);
+        var is_eos = false;
+        for (eos) |e| if (tok_u32 == e) {
+            is_eos = true;
+            break;
+        };
+        if (is_eos) break;
+        try out_ids.append(gpa, tok_u32);
+        // Early-exit: stop as soon as we have a newline or a complete terminal label (`NONE`, `FEEDBACK_*`).
+        const partial = tok.decode(gpa, out_ids.items, false) catch null;
+        if (partial) |p| {
+            defer gpa.free(p);
+            const pt = std.mem.trim(u8, p, " \t\r`\"'");
+            if (std.mem.indexOfScalar(u8, p, '\n') != null) break;
+            if (std.ascii.eqlIgnoreCase(pt, "NONE")) break;
+            if (std.ascii.eqlIgnoreCase(pt, "FEEDBACK_SPECIFIC")) break;
+            if (std.ascii.eqlIgnoreCase(pt, "FEEDBACK_VAGUE")) break;
+        }
+        pos_val += @intCast(rows);
+        next_tok = @intCast(tok_u32);
+        is_prefill = false;
+    }
+    return try tok.decode(gpa, out_ids.items, false);
 }
 
 pub fn parseRouteReply(raw: []const u8, num_rules: usize) host.AblationRouteOut {
