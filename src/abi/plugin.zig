@@ -831,6 +831,32 @@ pub const Ablation = extern struct {
     strengths: Span(f32) = .{},
     /// One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none.
     keys: Span(u64) = .{},
+    /// Optional adaptive gate vectors `[slots, hidden]` f32 (Living Weights trigger); empty = static ablation.
+    /// When present, effective strength per token is `s * sigmoid(sharp * (y · gate - margin))`.
+    gates: Array = .{},
+    /// Optional replacement injection vectors `[slots, hidden]` f32 (`y <- y - eff_s (y·r) r + eff_s * inject`);
+    /// empty = pure erasure.
+    injects: Array = .{},
+    /// Per-slot gate margin (`[slots]` f32; default 0.0). Read only when `size` reaches it.
+    margins: Span(f32) = .{},
+    /// Per-slot gate sharpness (`[slots]` f32; default 16.0). Read only when `size` reaches it.
+    sharps: Span(f32) = .{},
+
+    pub fn hasGates(a: *const Ablation) bool {
+        return a.size >= @offsetOf(Ablation, "gates") + @sizeOf(Array) and a.gates.ctx != null;
+    }
+
+    pub fn hasInjects(a: *const Ablation) bool {
+        return a.size >= @offsetOf(Ablation, "injects") + @sizeOf(Array) and a.injects.ctx != null;
+    }
+
+    pub fn marginsSlice(a: *const Ablation) []const f32 {
+        return if (a.size >= @offsetOf(Ablation, "margins") + @sizeOf(Span(f32))) a.margins.slice() else &.{};
+    }
+
+    pub fn sharpsSlice(a: *const Ablation) []const f32 {
+        return if (a.size >= @offsetOf(Ablation, "sharps") + @sizeOf(Span(f32))) a.sharps.slice() else &.{};
+    }
 };
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs

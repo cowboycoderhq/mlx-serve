@@ -19,6 +19,13 @@ pub const Profile = struct {
     name: []const u8,
     /// Unit direction `[hidden]`; empty when the profile was refused.
     direction: []const f32 = &.{},
+    /// Optional adaptive gate vector `[hidden]` (Living Weights trigger); null = static ablation.
+    gate: ?[]const f32 = null,
+    /// Optional replacement injection vector `[hidden]`; null = pure erasure.
+    inject: ?[]const f32 = null,
+    /// Gate margin & sharpness for adaptive mode (defaults: 0.0, 16.0).
+    margin: f32 = 0.0,
+    sharp: f32 = 16.0,
     /// Lowercase hex sha256 of the exact `config.json` bytes of the pack the profile was computed on (the field name LoRA
     /// overlays use for the same binding).
     config_sha256: [64]u8 = @splat('0'),
@@ -152,13 +159,40 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
     var p: Profile = .{ .name = name };
     for (&p.config_sha256, sha.string) |*o, c| o.* = std.ascii.toLower(c);
-    p.direction = readDirection(a, bytes, @intCast(hidden.integer)) catch |e| return .{ .name = name, .refused = switch (e) {
+    const hidden_u32: u32 = @intCast(hidden.integer);
+    p.direction = readTensor(a, bytes, "direction", hidden_u32, true) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ZeroDirection => "the direction is zero",
         error.ShapeMismatch => "the direction's shape is not [hidden_size]",
         error.UnsupportedDtype => "the direction's dtype is not F32, F16 or BF16",
         error.OutOfMemory => return error.OutOfMemory,
         else => "direction.safetensors is malformed",
     } };
+    p.gate = readOptionalTensor(a, bytes, "gate", hidden_u32) catch |e| return .{ .name = name, .refused = switch (e) {
+        error.ShapeMismatch => "the gate's shape is not [hidden_size]",
+        error.UnsupportedDtype => "the gate's dtype is not F32, F16 or BF16",
+        error.OutOfMemory => return error.OutOfMemory,
+        else => "direction.safetensors gate tensor is malformed",
+    } };
+    p.inject = readOptionalTensor(a, bytes, "inject", hidden_u32) catch |e| return .{ .name = name, .refused = switch (e) {
+        error.ShapeMismatch => "the inject's shape is not [hidden_size]",
+        error.UnsupportedDtype => "the inject's dtype is not F32, F16 or BF16",
+        error.OutOfMemory => return error.OutOfMemory,
+        else => "direction.safetensors inject tensor is malformed",
+    } };
+    if (root.get("margin")) |mv| p.margin = switch (mv) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => return .{ .name = name, .refused = "manifest margin must be a number" },
+    };
+    if (root.get("sharp")) |sv| {
+        const sh: f32 = switch (sv) {
+            .float => |f| @floatCast(f),
+            .integer => |i| @floatFromInt(i),
+            else => return .{ .name = name, .refused = "manifest sharp must be a positive number" },
+        };
+        if (!(sh > 0)) return .{ .name = name, .refused = "manifest sharp must be positive" };
+        p.sharp = sh;
+    }
     var h = std.hash.Wyhash.init(0);
     h.update(manifest);
     h.update(bytes);
@@ -173,8 +207,16 @@ fn isHex(s: []const u8) bool {
 
 const TensorError = error{ Malformed, ShapeMismatch, UnsupportedDtype, ZeroDirection, OutOfMemory };
 
-/// The tensor `direction` of a safetensors file as a unit f32 vector of `hidden` values (`[hidden]` or `[1, hidden]`).
-fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorError![]f32 {
+/// Read a named 1D tensor (`[hidden]` or `[1, hidden]`) from a safetensors buffer; optionally unit-normalizes.
+fn readTensor(a: std.mem.Allocator, bytes: []const u8, key: []const u8, hidden: u32, normalize: bool) TensorError![]f32 {
+    return (try readTensorInner(a, bytes, key, hidden, normalize)) orelse error.Malformed;
+}
+
+fn readOptionalTensor(a: std.mem.Allocator, bytes: []const u8, key: []const u8, hidden: u32) TensorError!?[]f32 {
+    return readTensorInner(a, bytes, key, hidden, false);
+}
+
+fn readTensorInner(a: std.mem.Allocator, bytes: []const u8, key: []const u8, hidden: u32, normalize: bool) TensorError!?[]f32 {
     if (bytes.len < 8) return error.Malformed;
     const hlen = std.mem.readInt(u64, bytes[0..8], .little);
     if (hlen > bytes.len - 8) return error.Malformed;
@@ -182,7 +224,7 @@ fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorErr
     const data = bytes[8 + @as(usize, @intCast(hlen)) ..];
     const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return error.Malformed;
     if (parsed.value != .object) return error.Malformed;
-    const t = parsed.value.object.get("direction") orelse return error.Malformed;
+    const t = parsed.value.object.get(key) orelse return null;
     if (t != .object) return error.Malformed;
     const dtype = t.object.get("dtype") orelse return error.Malformed;
     const shape = t.object.get("shape") orelse return error.Malformed;
@@ -215,9 +257,11 @@ fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorErr
         if (!std.math.isFinite(o.*)) return error.Malformed;
         norm += @as(f64, o.*) * o.*;
     }
-    if (norm < 1e-12) return error.ZeroDirection;
-    const inv: f32 = @floatCast(1.0 / @sqrt(norm));
-    for (out) |*o| o.* *= inv;
+    if (normalize) {
+        if (norm < 1e-12) return error.ZeroDirection;
+        const inv: f32 = @floatCast(1.0 / @sqrt(norm));
+        for (out) |*o| o.* *= inv;
+    }
     return out;
 }
 
@@ -246,7 +290,15 @@ pub const Selected = struct {
     pub fn request(self: Selected) Request {
         var h = std.hash.Wyhash.init(self.profile.hash);
         h.update(std.mem.asBytes(&self.strength));
-        return .{ .direction = self.profile.direction, .strength = self.strength, .key = h.final() | 1 };
+        return .{
+            .direction = self.profile.direction,
+            .strength = self.strength,
+            .key = h.final() | 1,
+            .gate = self.profile.gate,
+            .inject = self.profile.inject,
+            .margin = self.profile.margin,
+            .sharp = self.profile.sharp,
+        };
     }
 };
 

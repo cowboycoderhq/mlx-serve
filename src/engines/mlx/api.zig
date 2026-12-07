@@ -70,6 +70,7 @@ pub const table: host.Api = .{
     .recall_lane = recall_mod.recallLaneAbi,
     .install_admission_hooks = @import("admission/admit.zig").installSchedulerHooks,
     .set_gen_yield = setGenYield,
+    .ablation_extract = @import("ablation_extract.zig").extractAbi,
 };
 
 fn addr() callconv(.c) *const anyopaque {

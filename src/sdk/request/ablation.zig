@@ -7,4 +7,11 @@ pub const Request = struct {
     strength: f32,
     /// The profile's content hash with the strength folded in (`abi.Ablation.key`).
     key: u64,
+    /// Optional adaptive trigger vector `[hidden]` f32 (Living Weights gate); null = static ablation.
+    gate: ?[]const f32 = null,
+    /// Optional replacement vector `[hidden]` f32 added with the same effective gate; null = pure erasure.
+    inject: ?[]const f32 = null,
+    /// Gate margin and sharpness for adaptive mode (`sigmoid(sharp * (y · gate - margin))`).
+    margin: f32 = 0.0,
+    sharp: f32 = 16.0,
 };

@@ -89,6 +89,7 @@ pub const Api = struct {
     recall_lane: *const fn (bool) bool,
     install_admission_hooks: *const fn (bool) void,
     set_gen_yield: *const fn (bool) void,
+    ablation_extract: *const fn (*const AblationExtractReq, *AblationExtractOut) Err,
 };
 
 /// The offline single-prompt run's inputs.
@@ -209,6 +210,29 @@ pub const RecallEmptyRow = struct {
     ok: bool,
     read_only: bool,
     problem: []const u8,
+};
+
+pub const AblationExtractReq = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    out_dir: []const u8,
+    adaptive: bool = false,
+    layer: ?u32 = null,
+    margin: f32 = 0.5,
+    sharp: f32 = 16.0,
+    positive: []const []const u8 = &.{},
+    negative: []const []const u8 = &.{},
+};
+
+pub const AblationExtractOut = struct {
+    layer: u32 = 0,
+    hidden: u32 = 0,
+    pos_count: usize = 0,
+    neg_count: usize = 0,
+    adaptive: bool = false,
+    min_pos_score: f32 = 0,
+    max_neg_score: f32 = 0,
 };
 
 extern fn mlx_serve_mlx_api() callconv(.c) *const anyopaque;

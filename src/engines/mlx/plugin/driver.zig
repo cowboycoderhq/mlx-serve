@@ -1371,6 +1371,8 @@ const Ablated = struct {
     abl: abi.Ablation = .{},
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
+    margins: [MAX_BATCH_ROWS]f32 = undefined,
+    sharps: [MAX_BATCH_ROWS]f32 = undefined,
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
     fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
@@ -1380,33 +1382,92 @@ const Ablated = struct {
         const n = ctxs.len;
         const hidden = first.direction.len;
         if (n > MAX_BATCH_ROWS or hidden == 0) return error.PluginForwardUnsupported;
+        var any_gate = false;
+        var any_inject = false;
+        for (ctxs) |c| if (c.ablation) |a| {
+            if (a.gate != null) any_gate = true;
+            if (a.inject != null) any_inject = true;
+        };
         const rows = try std.heap.c_allocator.alloc(f32, n * hidden);
         defer std.heap.c_allocator.free(rows);
+        const gate_rows = if (any_gate) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
+        defer if (gate_rows) |gr| std.heap.c_allocator.free(gr);
+        const inj_rows = if (any_inject) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
+        defer if (inj_rows) |ir| std.heap.c_allocator.free(ir);
         for (ctxs, 0..) |c, i| {
             const dst = rows[i * hidden ..][0..hidden];
             const a = c.ablation orelse {
                 @memset(dst, 0);
                 self.strengths[i] = 0;
                 self.keys[i] = 0;
+                self.margins[i] = 0;
+                self.sharps[i] = 16.0;
+                if (gate_rows) |gr| @memset(gr[i * hidden ..][0..hidden], 0);
+                if (inj_rows) |ir| @memset(ir[i * hidden ..][0..hidden], 0);
                 continue;
             };
             if (a.direction.len != hidden) return error.PluginForwardUnsupported;
             @memcpy(dst, a.direction);
             self.strengths[i] = a.strength;
             self.keys[i] = a.key;
+            if (gate_rows) |gr| {
+                const gdst = gr[i * hidden ..][0..hidden];
+                if (a.gate) |gv| {
+                    if (gv.len != hidden) return error.PluginForwardUnsupported;
+                    @memcpy(gdst, gv);
+                    self.margins[i] = a.margin;
+                    self.sharps[i] = a.sharp;
+                } else {
+                    // Static slot in a mixed batch: zero gate + large negative margin => sigmoid ≈ 1.0.
+                    @memset(gdst, 0);
+                    self.margins[i] = -100.0;
+                    self.sharps[i] = 16.0;
+                }
+            }
+            if (inj_rows) |ir| {
+                const idst = ir[i * hidden ..][0..hidden];
+                if (a.inject) |iv| {
+                    if (iv.len != hidden) return error.PluginForwardUnsupported;
+                    @memcpy(idst, iv);
+                } else {
+                    @memset(idst, 0);
+                }
+            }
         }
         const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
         if (dirs.ctx == null) return error.OutOfMemory;
+        errdefer _ = mlx.mlx_array_free(dirs);
+        var gates_arr: abi.Array = .{};
+        if (gate_rows) |gr| {
+            const ga = mlx.mlx_array_new_data(gr.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+            if (ga.ctx == null) return error.OutOfMemory;
+            gates_arr = .{ .ctx = ga.ctx };
+        }
+        errdefer if (gates_arr.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = gates_arr.ctx });
+        };
+        var inj_arr: abi.Array = .{};
+        if (inj_rows) |ir| {
+            const ia = mlx.mlx_array_new_data(ir.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+            if (ia.ctx == null) return error.OutOfMemory;
+            inj_arr = .{ .ctx = ia.ctx };
+        }
         self.abl = .{
             .directions = .{ .ctx = dirs.ctx },
             .strengths = .of(self.strengths[0..n]),
             .keys = .of(self.keys[0..n]),
+            .gates = gates_arr,
+            .injects = inj_arr,
+            .margins = if (any_gate) .of(self.margins[0..n]) else .{},
+            .sharps = if (any_gate) .of(self.sharps[0..n]) else .{},
         };
         return &self.abl;
     }
 
     fn deinit(self: *Ablated) void {
         if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
+        if (self.abl.gates.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.gates.ctx });
+        if (self.abl.injects.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.injects.ctx });
     }
 };
 

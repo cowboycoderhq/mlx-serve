@@ -788,6 +788,10 @@ pub fn main(init: std.process.Init) !void {
             @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
             @import("host/plugins/cli.zig").cmdPlugin(allocator, io, args[2..]) catch std.process.exit(1);
             return;
+        } else if (std.mem.eql(u8, cmd, "ablation")) {
+            @import("host/plugins/loader.zig").loadAtStartup(io, allocator, &@import("plugins/registry.zig").entries, false, @import("mlx_stamp").bytes);
+            @import("host/cli/ablation.zig").cmdAblation(allocator, io, args[2..]) catch std.process.exit(1);
+            return;
         } else if (std.mem.eql(u8, cmd, "launch")) {
             if (args.len < 3) {
                 log.err("usage: mlx-serve launch <agent> — supported: {s}\n", .{launch_mod.AgentKind.names});

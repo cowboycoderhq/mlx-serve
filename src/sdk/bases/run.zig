@@ -64,6 +64,8 @@ pub const Run = struct {
     /// `Forward.ssm_checkpoints`: absolute positions after which a prompt forward files its recurrent state through
     /// `CacheOps.checkpoint`. Read by the model that serves it (`Caps.folds_prompt_tail`).
     prompt_checkpoints: []const u64 = &.{},
+    /// Per-forward directional / adaptive ablation (`Forward.ablation`); null = normal inference.
+    ablation: ?*const abi.Ablation = null,
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
         return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
@@ -261,6 +263,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         },
         .pipeline_every = f.pipeline_every,
         .prompt_checkpoints = promptCheckpoints(f),
+        .ablation = if (f.size >= @offsetOf(abi.Forward, "ablation") + @sizeOf(?*const abi.Ablation)) f.ablation else null,
     };
     const res = try Base.forward(&m.weights, &m.shared, &g, ids, r);
     if (caps.len > 0) {

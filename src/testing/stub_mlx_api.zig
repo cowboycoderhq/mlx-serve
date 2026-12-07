@@ -279,6 +279,11 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .ablation_extract = struct {
+        fn call(_: *const host_mlx.AblationExtractReq, _: *host_mlx.AblationExtractOut) host_mlx.Err {
+            unreached();
+        }
+    }.call,
 };
 
 pub fn ptr() *const anyopaque {
