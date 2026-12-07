@@ -874,39 +874,66 @@ fn ruleMatchesPrompt(keys_csv: []const u8, rule_text: []const u8, user_prompt: [
     return false;
 }
 
-fn matchLiveRulesDirective(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, user_prompt: []const u8) ?[]u8 {
+const RouteJob = struct {
+    lm: *LoadedModel,
+    req: *const mlx_engine.AblationRouteReq,
+    out: *mlx_engine.AblationRouteOut,
+    err_name: ?[]const u8 = null,
+
+    fn run(ctx_ptr: *anyopaque) void {
+        const self: *RouteJob = @ptrCast(@alignCast(ctx_ptr));
+        self.err_name = mlx_engine.api().ablation_route_loaded(self.lm, self.req, self.out);
+    }
+};
+
+fn stripSystemReminder(text: []const u8) []const u8 {
+    var s = std.mem.trim(u8, text, " \t\r\n");
+    while (std.mem.startsWith(u8, s, "<system-reminder>")) {
+        if (std.mem.indexOf(u8, s, "</system-reminder>")) |end| {
+            s = std.mem.trim(u8, s[end + "</system-reminder>".len ..], " \t\r\n");
+        } else break;
+    }
+    return s;
+}
+
+fn loadLiveRules(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, out_rules: *std.ArrayList([]const u8)) ?[]u8 {
     const path = std.fs.path.join(allocator, &.{ live_dir, "rules.txt" }) catch return null;
     defer allocator.free(path);
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return null;
-    defer allocator.free(existing);
-    const trimmed = std.mem.trim(u8, existing, " \t\r\n");
-    if (trimmed.len == 0) return null;
-
-    var matched: std.ArrayList([]const u8) = .empty;
-    defer matched.deinit(allocator);
-    var it = std.mem.splitScalar(u8, trimmed, '\n');
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return null;
+    var it = std.mem.splitScalar(u8, raw, '\n');
     while (it.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
         if (t.len == 0) continue;
-        const tab = std.mem.indexOfScalar(u8, t, '\t');
-        const keys_csv = if (tab) |idx| t[0..idx] else "";
-        const rule_text = if (tab) |idx| t[idx + 1 ..] else t;
-        if (ruleMatchesPrompt(keys_csv, rule_text, user_prompt)) {
-            matched.append(allocator, rule_text) catch return null;
-        }
+        const rule_text = if (std.mem.indexOfScalar(u8, t, '\t')) |idx| t[idx + 1 ..] else t;
+        if (rule_text.len > 0) out_rules.append(allocator, rule_text) catch {};
     }
-    if (matched.items.len == 0) return null;
+    return raw;
+}
 
+fn formatMatchedRules(allocator: std.mem.Allocator, rules: []const []const u8, mask: u32) ?[]u8 {
+    if (mask == 0) return null;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     out.appendSlice(allocator, "[Mandatory user preference for this request — follow strictly:]") catch return null;
-    for (matched.items) |r| {
-        out.appendSlice(allocator, "\n- ") catch return null;
-        out.appendSlice(allocator, r) catch return null;
+    var any = false;
+    for (rules, 0..) |r, idx| {
+        if (idx < 32 and (mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+            out.appendSlice(allocator, "\n- ") catch return null;
+            out.appendSlice(allocator, r) catch return null;
+            any = true;
+        }
+    }
+    if (!any) {
+        out.deinit(allocator);
+        return null;
     }
     return out.toOwnedSlice(allocator) catch null;
 }
-/// Automatic prompt-triggered live feedback hook for `/v1/chat/completions` when `--ablation-live` is active.
+
+/// Automatic prompt-triggered live feedback & semantic rule-routing hook for `/v1/chat/completions`
+/// when `--ablation-live` is active. Uses a single fast (~18-token) inference-thread classifier on
+/// the already-loaded model so unrecognized feedback phrasings and implicit/indirect prompts route
+/// accurately while off-target prompts stay 100% stock (bit-exact at temperature=0).
 pub fn maybeLiveFeedback(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -921,95 +948,118 @@ pub fn maybeLiveFeedback(
     const cfg = lm.config orelse return .none;
     const serves = if (cfg.plugin) |pb| pb.parsed.caps.ablation else false;
     if (!serves) return .none;
+    const sch = http_server.launch().global_scheduler orelse return .none;
 
     const last = messages[messages.len - 1];
-    var extract_text: ?[]const u8 = null;
-    var combined_buf: ?[]u8 = null;
-    defer if (combined_buf) |b| allocator.free(b);
-
-    if (std.mem.eql(u8, last.role, "user")) {
-        switch (classifyUserFeedback(last.content)) {
-            .specific => extract_text = last.content,
-            .needs_clarification => return .ask_clarification,
-            .none => {
-                if (messages.len >= 3) {
-                    const prev_asst = messages[messages.len - 2];
-                    const prev_user = messages[messages.len - 3];
-                    const ans = std.mem.trim(u8, last.content, " \t\r\n");
-                    if (std.mem.eql(u8, prev_user.role, "user") and
-                        std.mem.eql(u8, prev_asst.role, "assistant") and
-                        classifyUserFeedback(prev_user.content) == .needs_clarification and
-                        ans.len >= 4 and ans.len <= 512 and
-                        std.mem.indexOf(u8, ans, "```") == null)
-                    {
-                        combined_buf = std.fmt.allocPrint(allocator, "{s} ({s})", .{
-                            ans, std.mem.trim(u8, prev_user.content, " \t\r\n"),
-                        }) catch null;
-                        extract_text = combined_buf;
-                    }
-                }
-            },
-        }
-    }
+    if (!std.mem.eql(u8, last.role, "user")) return .none;
+    const user_text = stripSystemReminder(last.content);
+    if (user_text.len == 0) return .none;
 
     const live_dir = std.fs.path.join(allocator, &.{ set.profiles_dir, "live" }) catch return .none;
     defer allocator.free(live_dir);
 
-    if (extract_text) |fb_text| {
-        if (http_server.launch().global_scheduler) |sch| {
-            const req: mlx_engine.AblationFeedbackReq = .{
-                .io = stream.io,
-                .allocator = allocator,
-                .model_dir = lm.path,
-                .out_dir = live_dir,
-                .feedback = fb_text,
-            };
-            var out: mlx_engine.AblationExtractOut = .{};
-            var job: FeedbackJob = .{ .lm = lm, .req = &req, .out = &out };
-            var gen_req: GenRequest = .{
-                .ctx = &job,
-                .run = FeedbackJob.run,
-                .model = lm,
-                .peak_bytes = (lm.bytes_on_disk orelse 0) + (512 << 20),
-            };
-            sch.runGeneration(&gen_req) catch |e| {
-                log.warn("[ablation] live feedback job failed: {s}\n", .{@errorName(e)});
-                return .none;
-            };
-            if (job.err_name) |en| {
-                log.warn("[ablation] live feedback extract failed: {s}\n", .{en});
-                return .none;
-            }
-            appendLiveRule(allocator, stream.io, live_dir, fb_text);
-            _ = set.upsertProfile(stream.io, "live") catch |e| {
-                log.warn("[ablation] live profile hot-reload failed: {s}\n", .{@errorName(e)});
-                return .none;
-            };
-            log.info("[ablation] live profile updated from prompt feedback (layer={d}, pos={d}, neg={d})\n", .{
-                out.layer, out.pos_count, out.neg_count,
-            });
-        }
+    var rules: std.ArrayList([]const u8) = .empty;
+    defer rules.deinit(allocator);
+    const rules_raw = loadLiveRules(allocator, stream.io, live_dir, &rules);
+    defer if (rules_raw) |b| allocator.free(b);
+
+    // Fast 1-pass inference-thread semantic classification + rule routing (~18 tokens max).
+    var route_out: mlx_engine.AblationRouteOut = .{};
+    if (user_text.len <= MAX_FEEDBACK_BYTES * 2) {
+        const rreq: mlx_engine.AblationRouteReq = .{
+            .io = stream.io,
+            .allocator = allocator,
+            .user_prompt = user_text,
+            .rules = rules.items,
+        };
+        var rjob: RouteJob = .{ .lm = lm, .req = &rreq, .out = &route_out };
+        var rgen: GenRequest = .{
+            .ctx = &rjob,
+            .run = RouteJob.run,
+            .model = lm,
+            .peak_bytes = (lm.bytes_on_disk orelse 0) + (256 << 20),
+        };
+        sch.runGeneration(&rgen) catch {};
     }
 
-    const prof = set.find("live") orelse return .none;
-    if (prof.refused != null or prof.direction.len != cfg.hidden_size) return .none;
-    const sha = modelDigest(stream.io, lm) orelse return .none;
-    if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return .none;
+    var extract_text: ?[]const u8 = null;
+    var combined_buf: ?[]u8 = null;
+    defer if (combined_buf) |b| allocator.free(b);
 
-    // On-target routing: only attach the live steering vector + matching rule(s) when the user's
-    // prompt actually matches a learned domain (or on the feedback turn itself). Off-target prompts
-    // run 100% stock — bit-for-bit identical at temperature=0.
-    if (extract_text != null) {
+    switch (route_out.kind) {
+        .feedback_specific => if (user_text.len <= MAX_FEEDBACK_BYTES) {
+            extract_text = user_text;
+        },
+        .feedback_vague => return .ask_clarification,
+        .match_rules, .none => {
+            // Also support 2-turn clarification follow-up.
+            if (messages.len >= 3 and route_out.kind == .none) {
+                const prev_asst = messages[messages.len - 2];
+                const prev_user = messages[messages.len - 3];
+                const prev_clean = stripSystemReminder(prev_user.content);
+                if (std.mem.eql(u8, prev_user.role, "user") and
+                    std.mem.eql(u8, prev_asst.role, "assistant") and
+                    classifyUserFeedback(prev_clean) == .needs_clarification and
+                    user_text.len >= 4 and user_text.len <= 512 and
+                    std.mem.indexOf(u8, user_text, "```") == null)
+                {
+                    combined_buf = std.fmt.allocPrint(allocator, "{s} ({s})", .{ user_text, prev_clean }) catch null;
+                    extract_text = combined_buf;
+                }
+            }
+        },
+    }
+
+    if (extract_text) |fb_text| {
+        const req: mlx_engine.AblationFeedbackReq = .{
+            .io = stream.io,
+            .allocator = allocator,
+            .model_dir = lm.path,
+            .out_dir = live_dir,
+            .feedback = fb_text,
+        };
+        var out: mlx_engine.AblationExtractOut = .{};
+        var job: FeedbackJob = .{ .lm = lm, .req = &req, .out = &out };
+        var gen_req: GenRequest = .{
+            .ctx = &job,
+            .run = FeedbackJob.run,
+            .model = lm,
+            .peak_bytes = (lm.bytes_on_disk orelse 0) + (512 << 20),
+        };
+        sch.runGeneration(&gen_req) catch |e| {
+            log.warn("[ablation] live feedback job failed: {s}\n", .{@errorName(e)});
+            return .none;
+        };
+        if (job.err_name) |en| {
+            log.warn("[ablation] live feedback extract failed: {s}\n", .{en});
+            return .none;
+        }
+        appendLiveRule(allocator, stream.io, live_dir, fb_text);
+        _ = set.upsertProfile(stream.io, "live") catch |e| {
+            log.warn("[ablation] live profile hot-reload failed: {s}\n", .{@errorName(e)});
+            return .none;
+        };
+        log.info("[ablation] live profile updated from prompt feedback (layer={d}, pos={d}, neg={d})\n", .{
+            out.layer, out.pos_count, out.neg_count,
+        });
+        const prof = set.find("live") orelse return .none;
         const sel: Selected = .{ .profile = prof, .strength = 1.0 };
         stream.ablation = sel.request();
         stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
         return .none;
     }
-    if (matchLiveRulesDirective(allocator, stream.io, live_dir, last.content)) |dir_str| {
-        const sel: Selected = .{ .profile = prof, .strength = 1.0 };
-        stream.ablation = sel.request();
-        stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
-        return .{ .apply_rules = dir_str };
+
+    if (route_out.kind == .match_rules and route_out.matched_mask != 0) {
+        const prof = set.find("live") orelse return .none;
+        if (prof.refused != null or prof.direction.len != cfg.hidden_size) return .none;
+        const sha = modelDigest(stream.io, lm) orelse return .none;
+        if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return .none;
+        if (formatMatchedRules(allocator, rules.items, route_out.matched_mask)) |dir_str| {
+            const sel: Selected = .{ .profile = prof, .strength = 1.0 };
+            stream.ablation = sel.request();
+            stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
+            return .{ .apply_rules = dir_str };
+        }
     }
     return .none;
 }

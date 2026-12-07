@@ -92,6 +92,7 @@ pub const Api = struct {
     ablation_extract: *const fn (*const AblationExtractReq, *AblationExtractOut) Err,
     ablation_feedback_loaded: *const fn (*LoadedModel, *const AblationFeedbackReq, *AblationExtractOut) Err,
     ablation_feedback_offline: *const fn (*const AblationFeedbackReq, *AblationExtractOut) Err,
+    ablation_route_loaded: *const fn (*LoadedModel, *const AblationRouteReq, *AblationRouteOut) Err,
 };
 
 /// The offline single-prompt run's inputs.
@@ -237,6 +238,21 @@ pub const AblationFeedbackReq = struct {
     layer: ?u32 = null,
     margin: f32 = 0.5,
     sharp: f32 = 16.0,
+};
+
+pub const AblationRouteReq = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    user_prompt: []const u8,
+    rules: []const []const u8,
+};
+
+pub const AblationRouteKind = enum(u8) { none, feedback_vague, feedback_specific, match_rules };
+
+pub const AblationRouteOut = struct {
+    kind: AblationRouteKind = .none,
+    /// Bitmask of matched 0-based rule indices (up to 32 rules).
+    matched_mask: u32 = 0,
 };
 
 pub const AblationExtractOut = struct {

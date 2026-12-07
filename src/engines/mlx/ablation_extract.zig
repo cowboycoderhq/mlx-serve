@@ -62,6 +62,72 @@ pub fn extractFeedbackOfflineAbi(req: *const host.AblationFeedbackReq, out: *hos
     return null;
 }
 
+
+pub fn routeLoadedAbi(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *host.AblationRouteOut) ?[]const u8 {
+    runRouteLoaded(lm, req, out) catch |e| return @errorName(e);
+    return null;
+}
+
+fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *host.AblationRouteOut) !void {
+    const gpa = req.allocator;
+    const xfm = lm.transformer orelse return error.ModelNotLoaded;
+    const tok = lm.tokenizer orelse return error.ModelNotLoaded;
+    const chat_cfg = lm.chat_config orelse return error.ModelNotLoaded;
+    const b = xfm.plugin orelse return error.PluginRequiredForAblation;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var prompt_buf: std.ArrayList(u8) = .empty;
+    try prompt_buf.appendSlice(a,
+        \\You are a strict 1-line classifier for a user's standing behavioral preferences.
+        \\Standing rules:
+        \\
+    );
+    if (req.rules.len == 0) {
+        try prompt_buf.appendSlice(a, "(none)\n");
+    } else {
+        for (req.rules, 0..) |r, idx| {
+            const line = try std.fmt.allocPrint(a, "{d}: {s}\n", .{ idx + 1, r });
+            try prompt_buf.appendSlice(a, line);
+        }
+    }
+    const tail = try std.fmt.allocPrint(
+        a,
+        "\nLatest user message:\n\"\"\"\n{s}\n\"\"\"\n\n" ++
+            "Classify the latest user message into EXACTLY ONE of:\n" ++
+            "- FEEDBACK_SPECIFIC: user is stating a NEW standing style/format/behavior preference with a clear task or context (e.g. \"Cut the fluff when doing code reviews\", \"Skip the intro when summarizing\", \"No markdown tables in Slack\", \"Prefer TypeScript for frontend snippets\", \"Don't apologize when I correct a bug\", \"Return raw JSON only for API examples\", \"Explain math like I'm 12\").\n" ++
+            "- FEEDBACK_VAGUE: user is giving broad behavioral feedback with NO specific task/context (e.g. \"Stop being so wordy\", \"Be less formal\").\n" ++
+            "- MATCH <comma-separated rule numbers>: a normal user request (NOT new feedback) that falls under one or more standing rules above, including implicit/indirect phrasings (e.g. \"Is March good for Kyoto?\" -> travel; \"How do I make brownies?\" -> cooking recipe; \"Let Marcus know I'm out sick\" -> email; \"Fetch 10 rows from events in Postgres\" -> SQL; \"What does x & (x-1) == 0 do?\" -> code; \"Condense this paragraph\" -> summary).\n" ++
+            "- NONE: normal user request that is NOT new feedback and does NOT genuinely belong to any standing rule (e.g. biology about honeybees communicating food locations is NOT a cooking recipe).\n\n" ++
+            "Output ONLY one line: FEEDBACK_SPECIFIC, FEEDBACK_VAGUE, MATCH <numbers>, or NONE.",
+        .{req.user_prompt},
+    );
+    try prompt_buf.appendSlice(a, tail);
+
+    const raw = try generateGreedyIsolated(gpa, xfm, b, tok, chat_cfg, prompt_buf.items, 18);
+    defer gpa.free(raw);
+    out.* = parseRouteReply(raw, req.rules.len);
+}
+
+pub fn parseRouteReply(raw: []const u8, num_rules: usize) host.AblationRouteOut {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n`\"'.*");
+    if (std.ascii.startsWithIgnoreCase(trimmed, "FEEDBACK_SPECIFIC")) return .{ .kind = .feedback_specific };
+    if (std.ascii.startsWithIgnoreCase(trimmed, "FEEDBACK_VAGUE")) return .{ .kind = .feedback_vague };
+    if (std.ascii.startsWithIgnoreCase(trimmed, "MATCH")) {
+        var mask: u32 = 0;
+        var it = std.mem.tokenizeAny(u8, trimmed[5..], " \t\r\n,:;[]()and");
+        while (it.next()) |tok| {
+            const n = std.fmt.parseInt(usize, tok, 10) catch continue;
+            if (n >= 1 and n <= num_rules and n <= 32) {
+                mask |= @as(u32, 1) << @intCast(n - 1);
+            }
+        }
+        if (mask != 0) return .{ .kind = .match_rules, .matched_mask = mask };
+    }
+    return .{ .kind = .none };
+}
 fn runFeedbackOffline(req: *const host.AblationFeedbackReq, out: *host.AblationExtractOut) !void {
     const io = local(req.io);
     const gpa = req.allocator;
