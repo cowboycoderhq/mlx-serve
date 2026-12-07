@@ -944,6 +944,56 @@ fn formatMatchedRules(allocator: std.mem.Allocator, rules: []const []const u8, m
 /// when `--ablation-live` is active. Uses a single fast (~18-token) inference-thread classifier on
 /// the already-loaded model so unrecognized feedback phrasings and implicit/indirect prompts route
 /// accurately while off-target prompts stay 100% stock (bit-exact at temperature=0).
+fn looksLikeMetaFeedback(text: []const u8) bool {
+    if (classifyUserFeedback(text) != .none) return true;
+    const cues = [_][]const u8{
+        "when ", "whenever ", "always ", "never ", "prefer ", "don't ", "do not ",
+        "stop ", "cut the ", "skip the ", "no markdown", "like i'm", "use active",
+        "return raw", "put a ", "show unified", "from now on", "in future",
+    };
+    for (cues) |c| {
+        if (text.len >= c.len) {
+            var i: usize = 0;
+            while (i + c.len <= text.len) : (i += 1) {
+                if (std.ascii.eqlIgnoreCase(text[i .. i + c.len], c)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// High-precision (< 0.05 ms) CPU fast-path for unambiguous direct on-target prompts.
+/// Returns a rule bitmask ONLY when a rule's auto-extracted topics score >= 2 (multi-word topic
+/// phrase = +2, distinct non-generic single topic word = +1) and the prompt is not meta-feedback.
+/// Everything ambiguous (implicit phrasing, feedback, off-target) falls through to the GPU router.
+fn tryFastRouteOnTarget(rules: []const []const u8, user_prompt: []const u8) ?mlx_engine.AblationRouteOut {
+    if (rules.len == 0 or user_prompt.len == 0) return null;
+    if (looksLikeMetaFeedback(user_prompt)) return null;
+    var mask: u32 = 0;
+    for (rules, 0..) |line, idx| {
+        if (idx >= 32) break;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const keys_csv = line[0..tab];
+        if (keys_csv.len == 0) continue;
+        var score: u32 = 0;
+        var it = std.mem.splitScalar(u8, keys_csv, ',');
+        while (it.next()) |raw_k| {
+            const k = std.mem.trim(u8, raw_k, " \t\r\n");
+            if (k.len < 3) continue;
+            if (std.mem.indexOfScalar(u8, k, ' ') != null) {
+                if (containsWordIgnoreCase(user_prompt, k)) score += 2;
+            } else {
+                if (isGenericKeyword(k)) continue;
+                if (containsWordIgnoreCase(user_prompt, k)) score += 1;
+            }
+            if (score >= 2) break;
+        }
+        if (score >= 2) mask |= @as(u32, 1) << @intCast(idx);
+    }
+    if (mask != 0) return .{ .kind = .match_rules, .matched_mask = mask };
+    return null;
+}
+
 pub fn maybeLiveFeedback(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -973,9 +1023,10 @@ pub fn maybeLiveFeedback(
     const rules_raw = loadLiveRules(allocator, stream.io, live_dir, &rules);
     defer if (rules_raw) |b| allocator.free(b);
 
-    // Fast 1-pass inference-thread semantic classification + rule routing (~18 tokens max).
-    var route_out: mlx_engine.AblationRouteOut = .{};
-    if (user_text.len <= MAX_FEEDBACK_BYTES * 2) {
+    // Stage 1 (< 0.05 ms CPU fast-path): unmistakable high-confidence on-target hits skip the GPU router.
+    var route_out: mlx_engine.AblationRouteOut = tryFastRouteOnTarget(rules.items, user_text) orelse .{};
+    // Stage 2 (cached-prefix semantic router on GPU): handles implicit prompts, feedback, and off-target isolation.
+    if (route_out.kind == .none and user_text.len <= MAX_FEEDBACK_BYTES * 2) {
         const rreq: mlx_engine.AblationRouteReq = .{
             .io = stream.io,
             .allocator = allocator,

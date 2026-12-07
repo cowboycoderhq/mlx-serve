@@ -235,7 +235,8 @@ fn generateRouteCached(
         var common: usize = 0;
         const max_c = @min(prompt_ids.len, probe_ids.len);
         while (common < max_c and prompt_ids[common] == probe_ids[common]) : (common += 1) {}
-        // Keep at least 1 suffix token so the main pass always produces logits.
+        // Back off 2 tokens from the BPE boundary so first-char merges on future prompts never miss the prefix.
+        common = common -| 2;
         if (common >= prompt_ids.len and common > 0) common = prompt_ids.len - 1;
         if (common >= 16) {
             const p_i32 = try gpa.alloc(i32, common);
