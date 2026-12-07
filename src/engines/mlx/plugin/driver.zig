@@ -1460,6 +1460,7 @@ const Ablated = struct {
             .injects = inj_arr,
             .margins = if (any_gate) .of(self.margins[0..n]) else .{},
             .sharps = if (any_gate) .of(self.sharps[0..n]) else .{},
+            .target_layer = first.target_layer,
         };
         return &self.abl;
     }

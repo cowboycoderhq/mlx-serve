@@ -77,7 +77,8 @@ pub fn Decoder(comptime spec: anytype) type {
             if (@hasDecl(Hooks, "afterEmbed")) h = try Hooks.afterEmbed(&w.extra, &c, h);
             var dt = mlx.DtypeTrace.begin("decoder", h, null);
             const armed_abl = if (run.ablation) |ab| try armAblation(g, ab, run.slots) else null;
-            if (armed_abl) |ab| h = try applyAblation(g, h, ab);
+            const all_layer_abl = if (armed_abl) |ab| ab.target_layer < 0 else false;
+            if (all_layer_abl) h = try applyAblation(g, h, armed_abl.?);
 
             var carried: ?Array = null;
             for (w.layers, 0..) |*L, i| {
@@ -87,13 +88,15 @@ pub fn Decoder(comptime spec: anytype) type {
                 c.layer = @intCast(i);
                 const normed = carried orelse try Norm.forward(&L.input_norm, &c, h);
                 var mixed = try blockOut(Mixer, &L.mixer, &c, normed);
-                if (armed_abl) |ab| mixed.x = try applyAblation(&lg, mixed.x, ab);
+                if (all_layer_abl) mixed.x = try applyAblation(&lg, mixed.x, armed_abl.?);
                 const mid = try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
                 var m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
-                if (armed_abl) |ab| m.x = try applyAblation(&lg, m.x, ab);
-                const next: ?*const Norm.Weights = if (per_layer) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
+                if (all_layer_abl) m.x = try applyAblation(&lg, m.x, armed_abl.?);
+                const layer_hit = if (armed_abl) |ab| ab.target_layer == @as(i32, @intCast(i)) else false;
+                const next: ?*const Norm.Weights = if (per_layer or layer_hit) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
                 var end = try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
                 if (per_layer) end.h = try Hooks.perLayer(&w.extra, &c, end.h);
+                if (layer_hit) end.h = try applyAblation(&lg, end.h, armed_abl.?);
 
                 c.g = g;
                 const old_h = h;
@@ -132,6 +135,8 @@ const ArmedAblation = struct {
     /// `[slots, 1, 1]` f32 gate margin and sharpness (only set when `gate != null`).
     margin: Array = .{},
     sharp: Array = .{},
+    /// `< 0` = all residual writes; `>= 0` = apply once to `h` at layer `target_layer`.
+    target_layer: i32 = -1,
 };
 
 fn armAblation(g: *Graph, ab: *const abi.Ablation, slots: c_int) !?ArmedAblation {
@@ -167,6 +172,7 @@ fn armAblation(g: *Graph, ab: *const abi.Ablation, slots: c_int) !?ArmedAblation
         if (ish.len != 2 or ish[0] != slots or ish[1] != hidden) return error.AblationShape;
         out.inject = try g.reshape(try g.astype(ia, .float32), &.{ slots, 1, hidden });
     }
+    out.target_layer = ab.targetLayer();
     return out;
 }
 

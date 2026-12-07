@@ -33,6 +33,8 @@ pub const Profile = struct {
     inject: ?[]const f32 = null,
     /// Gate margin & sharpness for adaptive mode (defaults: 0.0, 16.0).
     margin: f32 = 0.0,
+    /// Optional target layer (`>= 0`) for layer-localized residual steering; `< 0` = all layers.
+    target_layer: i32 = -1,
     sharp: f32 = 16.0,
     /// Lowercase hex sha256 of the exact `config.json` bytes of the pack the profile was computed on (the field name LoRA
     /// overlays use for the same binding).
@@ -233,6 +235,10 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
         if (!(sh > 0)) return .{ .name = name, .refused = "manifest sharp must be positive" };
         p.sharp = sh;
     }
+    if (root.get("layer")) |lv| {
+        if (lv != .integer or lv.integer < 0 or lv.integer > 4096) return .{ .name = name, .refused = "manifest layer must be a non-negative integer" };
+        p.target_layer = @intCast(lv.integer);
+    }
     var h = std.hash.Wyhash.init(0);
     h.update(manifest);
     h.update(bytes);
@@ -338,6 +344,7 @@ pub const Selected = struct {
             .inject = self.profile.inject,
             .margin = self.profile.margin,
             .sharp = self.profile.sharp,
+            .target_layer = self.profile.target_layer,
         };
     }
 };
@@ -657,6 +664,9 @@ pub fn classifyUserFeedback(text: []const u8) FeedbackKind {
         "keep responses short",
         "be brief",
         "more brief",
+        "be casual",
+        "always start with",
+        "always include",
         "stop being so ",
         "stop being overly ",
         "don't be so ",
@@ -718,23 +728,80 @@ fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+pub const LiveAction = union(enum) {
+    none,
+    ask_clarification,
+    apply_rules: []u8,
+};
+
+const MAX_LIVE_RULES: usize = 12;
+
+fn appendLiveRule(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, rule: []const u8) void {
+    const clean = std.mem.trim(u8, rule, " \t\r\n");
+    if (clean.len == 0) return;
+    const path = std.fs.path.join(allocator, &.{ live_dir, "rules.txt" }) catch return;
+    defer allocator.free(path);
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024)) catch null;
+    defer if (existing) |e| allocator.free(e);
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(allocator);
+    if (existing) |e| {
+        var it = std.mem.splitScalar(u8, e, '\n');
+        while (it.next()) |line| {
+            const t = std.mem.trim(u8, line, " \t\r");
+            if (t.len == 0 or std.mem.eql(u8, t, clean)) continue;
+            lines.append(allocator, t) catch return;
+        }
+    }
+    lines.append(allocator, clean) catch return;
+    const start: usize = if (lines.items.len > MAX_LIVE_RULES) lines.items.len - MAX_LIVE_RULES else 0;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    for (lines.items[start..]) |l| {
+        out.appendSlice(allocator, l) catch return;
+        out.append(allocator, '\n') catch return;
+    }
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items }) catch {};
+}
+
+fn buildLiveRulesDirective(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8) ?[]u8 {
+    const path = std.fs.path.join(allocator, &.{ live_dir, "rules.txt" }) catch return null;
+    defer allocator.free(path);
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024)) catch return null;
+    defer allocator.free(existing);
+    const trimmed = std.mem.trim(u8, existing, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    out.appendSlice(allocator, "[Learned user preferences — apply a rule ONLY when the user's request matches that rule's exact scope; never apply to math, logic, or unrelated topics:]") catch return null;
+    var it = std.mem.splitScalar(u8, trimmed, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0) continue;
+        out.appendSlice(allocator, "\n- ") catch return null;
+        out.appendSlice(allocator, t) catch return null;
+    }
+    return out.toOwnedSlice(allocator) catch null;
+}
+
 /// Automatic prompt-triggered live feedback hook for `/v1/chat/completions` when `--ablation-live` is active.
-/// Returns `true` if the user's feedback was too vague and the model should ask concise follow-up questions
-/// before extracting a profile.
 pub fn maybeLiveFeedback(
     allocator: std.mem.Allocator,
     stream: *Conn,
     lm: *LoadedModel,
     messages: anytype,
-) bool {
-    if (stream.ablation != null or messages.len == 0) return false;
-    const set = if (http_server.g_ablation) |*s| s else return false;
-    if (!set.live_enabled) return false;
-    const key = stream.ablation_key orelse return false;
-    if (!set.keyMatches(key)) return false;
-    const cfg = lm.config orelse return false;
+) LiveAction {
+    if (stream.ablation != null or messages.len == 0) return .none;
+    const set = if (http_server.g_ablation) |*s| s else return .none;
+    if (!set.live_enabled) return .none;
+    const key = stream.ablation_key orelse return .none;
+    if (!set.keyMatches(key)) return .none;
+    const cfg = lm.config orelse return .none;
     const serves = if (cfg.plugin) |pb| pb.parsed.caps.ablation else false;
-    if (!serves) return false;
+    if (!serves) return .none;
 
     const last = messages[messages.len - 1];
     var extract_text: ?[]const u8 = null;
@@ -744,10 +811,8 @@ pub fn maybeLiveFeedback(
     if (std.mem.eql(u8, last.role, "user")) {
         switch (classifyUserFeedback(last.content)) {
             .specific => extract_text = last.content,
-            .needs_clarification => return true,
+            .needs_clarification => return .ask_clarification,
             .none => {
-                // Check 2-turn follow-up: prior user message needed clarification, assistant asked a question,
-                // and the user just answered concisely.
                 if (messages.len >= 3) {
                     const prev_asst = messages[messages.len - 2];
                     const prev_user = messages[messages.len - 3];
@@ -759,7 +824,7 @@ pub fn maybeLiveFeedback(
                         std.mem.indexOf(u8, ans, "```") == null)
                     {
                         combined_buf = std.fmt.allocPrint(allocator, "{s} ({s})", .{
-                            std.mem.trim(u8, prev_user.content, " \t\r\n"), ans,
+                            ans, std.mem.trim(u8, prev_user.content, " \t\r\n"),
                         }) catch null;
                         extract_text = combined_buf;
                     }
@@ -768,15 +833,16 @@ pub fn maybeLiveFeedback(
         }
     }
 
+    const live_dir = std.fs.path.join(allocator, &.{ set.profiles_dir, "live" }) catch return .none;
+    defer allocator.free(live_dir);
+
     if (extract_text) |fb_text| {
         if (http_server.launch().global_scheduler) |sch| {
-            const out_dir = std.fs.path.join(allocator, &.{ set.profiles_dir, "live" }) catch return false;
-            defer allocator.free(out_dir);
             const req: mlx_engine.AblationFeedbackReq = .{
                 .io = stream.io,
                 .allocator = allocator,
                 .model_dir = lm.path,
-                .out_dir = out_dir,
+                .out_dir = live_dir,
                 .feedback = fb_text,
             };
             var out: mlx_engine.AblationExtractOut = .{};
@@ -789,15 +855,16 @@ pub fn maybeLiveFeedback(
             };
             sch.runGeneration(&gen_req) catch |e| {
                 log.warn("[ablation] live feedback job failed: {s}\n", .{@errorName(e)});
-                return false;
+                return .none;
             };
             if (job.err_name) |en| {
                 log.warn("[ablation] live feedback extract failed: {s}\n", .{en});
-                return false;
+                return .none;
             }
+            appendLiveRule(allocator, stream.io, live_dir, fb_text);
             _ = set.upsertProfile(stream.io, "live") catch |e| {
                 log.warn("[ablation] live profile hot-reload failed: {s}\n", .{@errorName(e)});
-                return false;
+                return .none;
             };
             log.info("[ablation] live profile updated from prompt feedback (layer={d}, pos={d}, neg={d})\n", .{
                 out.layer, out.pos_count, out.neg_count,
@@ -805,14 +872,17 @@ pub fn maybeLiveFeedback(
         }
     }
 
-    const prof = set.find("live") orelse return false;
-    if (prof.refused != null or prof.direction.len != cfg.hidden_size) return false;
-    const sha = modelDigest(stream.io, lm) orelse return false;
-    if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return false;
+    const prof = set.find("live") orelse return .none;
+    if (prof.refused != null or prof.direction.len != cfg.hidden_size) return .none;
+    const sha = modelDigest(stream.io, lm) orelse return .none;
+    if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return .none;
     const sel: Selected = .{ .profile = prof, .strength = 1.0 };
     stream.ablation = sel.request();
     stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
-    return false;
+    if (buildLiveRulesDirective(allocator, stream.io, live_dir)) |dir_str| {
+        return .{ .apply_rules = dir_str };
+    }
+    return .none;
 }
 
 test "ablation live feedback: classifyUserFeedback separates specific, needs_clarification, and normal prompts" {

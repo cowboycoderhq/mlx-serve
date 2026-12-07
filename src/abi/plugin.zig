@@ -841,6 +841,9 @@ pub const Ablation = extern struct {
     margins: Span(f32) = .{},
     /// Per-slot gate sharpness (`[slots]` f32; default 16.0). Read only when `size` reaches it.
     sharps: Span(f32) = .{},
+    /// Optional layer index (`>= 0`) at which to apply residual steering directly to `h` (matching the
+    /// exact layer captured by `capture_layers`); `< 0` = all residual writes (classic #1045).
+    target_layer: i32 = -1,
 
     pub fn hasGates(a: *const Ablation) bool {
         return a.size >= @offsetOf(Ablation, "gates") + @sizeOf(Array) and a.gates.ctx != null;
@@ -856,6 +859,10 @@ pub const Ablation = extern struct {
 
     pub fn sharpsSlice(a: *const Ablation) []const f32 {
         return if (a.size >= @offsetOf(Ablation, "sharps") + @sizeOf(Span(f32))) a.sharps.slice() else &.{};
+    }
+
+    pub fn targetLayer(a: *const Ablation) i32 {
+        return if (a.size >= @offsetOf(Ablation, "target_layer") + @sizeOf(i32)) a.target_layer else -1;
     }
 };
 

@@ -688,14 +688,27 @@ pub fn handleChatCompletions(
     // Log the request
     const last_msg = messages.items[messages.items.len - 1];
     const preview_len = @min(last_msg.content.len, 80);
-    if (ablation.maybeLiveFeedback(allocator, stream, lm, messages.items)) {
-        if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
-            const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, ablation.clarification_instruction });
-            try content_allocs.append(allocator, combined);
-            messages.items[0].content = combined;
-        } else {
-            try messages.insert(allocator, 0, .{ .role = "system", .content = ablation.clarification_instruction, .tool_calls = null, .tool_call_id = null });
-        }
+    switch (ablation.maybeLiveFeedback(allocator, stream, lm, messages.items)) {
+        .none => {},
+        .ask_clarification => {
+            if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
+                const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, ablation.clarification_instruction });
+                try content_allocs.append(allocator, combined);
+                messages.items[0].content = combined;
+            } else {
+                try messages.insert(allocator, 0, .{ .role = "system", .content = ablation.clarification_instruction, .tool_calls = null, .tool_call_id = null });
+            }
+        },
+        .apply_rules => |rules_str| {
+            try content_allocs.append(allocator, rules_str);
+            if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
+                const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, rules_str });
+                try content_allocs.append(allocator, combined);
+                messages.items[0].content = combined;
+            } else {
+                try messages.insert(allocator, 0, .{ .role = "system", .content = rules_str, .tool_calls = null, .tool_call_id = null });
+            }
+        },
     }
 
     // Compute sizes for debug info

@@ -167,13 +167,53 @@ fn runFeedbackCore(
         neg_n += 1;
     }
 
-    const dir = try gpa.alloc(f32, hidden);
-    defer gpa.free(dir);
-    try computeMeanDiff(pos_acts[0..pos_n], neg_acts[0..neg_n], dir);
-
+    // 2. Living Weights trigger `gate`: separates target-context prompts (pos_acts) from unrelated prompts (neg_acts).
     const gate = try gpa.alloc(f32, hidden);
     defer gpa.free(gate);
     const sep = try fitGate(gpa, pos_acts[0..pos_n], neg_acts[0..neg_n], req.margin, gate);
+
+    // 3. Paired-behavior steering (`direction` + `inject`): hold the exact same target-context prompts
+    // constant and compare default activations (`pos_acts`) vs. preference-guided activations (`des_acts`).
+    const des_sys = try std.fmt.allocPrint(a, "Follow this user preference strictly and literally: {s}", .{req.feedback});
+    var des_acts = try gpa.alloc([]f32, pos_n);
+    var des_n: usize = 0;
+    defer {
+        for (des_acts[0..des_n]) |r| gpa.free(r);
+        gpa.free(des_acts);
+    }
+    for (pos_list.items[0..pos_n]) |p| {
+        des_acts[des_n] = try captureLastRowWithSystem(gpa, xfm, b, tok, chat_cfg, des_sys, p, layer, hidden);
+        des_n += 1;
+    }
+
+    // Δ = mean(desired) - mean(default):
+    //   direction = normalize(-Δ)  (erases default/unwanted style)
+    //   inject    = (1 / (2 * n_layers)) * Δ  (cumulatively steers +1.0 * Δ across residual writes)
+    const dir = try gpa.alloc(f32, hidden);
+    defer gpa.free(dir);
+    const inj = try gpa.alloc(f32, hidden);
+    defer gpa.free(inj);
+    @memset(inj, 0);
+    const inv_p: f32 = 1.0 / @as(f32, @floatFromInt(pos_n));
+    for (0..pos_n) |i| {
+        for (inj, des_acts[i], pos_acts[i]) |*dst, d_val, p_val| {
+            dst.* += (d_val - p_val) * inv_p;
+        }
+    }
+    var norm2: f64 = 0;
+    for (inj) |v| norm2 += @as(f64, v) * v;
+    if (norm2 < 1e-12) {
+        try computeMeanDiff(pos_acts[0..pos_n], neg_acts[0..neg_n], dir);
+        @memset(inj, 0);
+    } else {
+        const inv_norm: f32 = @floatCast(1.0 / @sqrt(norm2));
+        // Applied once at `layer` directly to `h` (exact basis of Δ): full-strength 1.5x steer.
+        const steer_scale: f32 = 0.35;
+        for (dir, inj) |*d_out, *v_io| {
+            d_out.* = -v_io.* * inv_norm;
+            v_io.* *= steer_scale;
+        }
+    }
 
     const cfg_path = try std.fs.path.join(gpa, &.{ model_dir, "config.json" });
     defer gpa.free(cfg_path);
@@ -183,8 +223,7 @@ fn runFeedbackCore(
     std.crypto.hash.sha2.Sha256.hash(cfg_bytes, &sha_raw, .{});
     const sha_hex = std.fmt.bytesToHex(sha_raw, .lower);
 
-    try writeProfile(gpa, io, req.out_dir, hidden, &sha_hex, dir, gate, req.margin, req.sharp);
-
+    try writeProfile(gpa, io, req.out_dir, hidden, &sha_hex, dir, gate, inj, @intCast(layer), req.margin, req.sharp);
     out.* = .{
         .layer = layer,
         .hidden = @intCast(hidden),
@@ -389,7 +428,7 @@ fn run(req: *const host.AblationExtractReq, out: *host.AblationExtractOut) !void
     std.crypto.hash.sha2.Sha256.hash(cfg_bytes, &sha_raw, .{});
     const sha_hex = std.fmt.bytesToHex(sha_raw, .lower);
 
-    try writeProfile(gpa, io, req.out_dir, hidden, &sha_hex, dir, gate, req.margin, req.sharp);
+    try writeProfile(gpa, io, req.out_dir, hidden, &sha_hex, dir, gate, null, if (gate != null) @as(i32, @intCast(layer)) else -1, req.margin, req.sharp);
 
     out.* = .{
         .layer = layer,
@@ -412,8 +451,30 @@ fn captureLastRow(
     layer: u32,
     hidden: usize,
 ) ![]f32 {
-    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = prompt }};
-    const ids = try chat_mod.formatChat(gpa, tok, &msgs, chat_cfg, null, null, false, null, false);
+    return captureLastRowWithSystem(gpa, xfm, b, tok, chat_cfg, null, prompt, layer, hidden);
+}
+
+fn captureLastRowWithSystem(
+    gpa: Allocator,
+    xfm: *Transformer,
+    b: *plugin_driver.Bound,
+    tok: *const tokenizer_mod.Tokenizer,
+    chat_cfg: *const chat_mod.ChatConfig,
+    system_prompt: ?[]const u8,
+    prompt: []const u8,
+    layer: u32,
+    hidden: usize,
+) ![]f32 {
+    var msgs_buf: [2]chat_mod.Message = undefined;
+    const msgs: []const chat_mod.Message = if (system_prompt) |sys| blk: {
+        msgs_buf[0] = .{ .role = "system", .content = sys };
+        msgs_buf[1] = .{ .role = "user", .content = prompt };
+        break :blk msgs_buf[0..2];
+    } else blk: {
+        msgs_buf[0] = .{ .role = "user", .content = prompt };
+        break :blk msgs_buf[0..1];
+    };
+    const ids = try chat_mod.formatChat(gpa, tok, msgs, chat_cfg, null, null, false, null, false);
     defer gpa.free(ids);
     if (ids.len == 0) return error.EmptyPrompt;
 
@@ -589,6 +650,8 @@ pub fn writeProfile(
     config_sha256: *const [64]u8,
     direction: []const f32,
     gate: ?[]const f32,
+    inject: ?[]const f32,
+    target_layer: i32,
     margin: f32,
     sharp: f32,
 ) !void {
@@ -597,7 +660,13 @@ pub fn writeProfile(
     defer dir.close(io);
 
     // 1. manifest.json
-    const manifest = if (gate != null)
+    const manifest = if (gate != null and target_layer >= 0)
+        try std.fmt.allocPrint(
+            gpa,
+            "{{\"format\":\"mlx-serve-ablation\",\"version\":1,\"hidden_size\":{d},\"base_config_sha256\":\"{s}\",\"layer\":{d},\"margin\":{d:.4},\"sharp\":{d:.4}}}\n",
+            .{ hidden, config_sha256, target_layer, margin, sharp },
+        )
+    else if (gate != null)
         try std.fmt.allocPrint(
             gpa,
             "{{\"format\":\"mlx-serve-ablation\",\"version\":1,\"hidden_size\":{d},\"base_config_sha256\":\"{s}\",\"margin\":{d:.4},\"sharp\":{d:.4}}}\n",
@@ -611,32 +680,43 @@ pub fn writeProfile(
         );
     defer gpa.free(manifest);
     try dir.writeFile(io, .{ .sub_path = "manifest.json", .data = manifest });
-
-    // 2. direction.safetensors (F32 `direction`, plus optional F32 `gate`)
+    // 2. direction.safetensors (F32 `direction`, plus optional F32 `gate` and optional F32 `inject`)
     const dir_bytes = hidden * 4;
-    const header = if (gate != null)
-        try std.fmt.allocPrint(
-            gpa,
-            "{{\"direction\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}},\"gate\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}}}",
-            .{ hidden, dir_bytes, hidden, dir_bytes, dir_bytes * 2 },
-        )
-    else
-        try std.fmt.allocPrint(
-            gpa,
-            "{{\"direction\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}",
-            .{ hidden, dir_bytes },
-        );
-    defer gpa.free(header);
+    var hdr_buf: std.ArrayList(u8) = .empty;
+    defer hdr_buf.deinit(gpa);
+    try hdr_buf.appendSlice(gpa, "{");
+    var off: usize = 0;
+    const dir_entry = try std.fmt.allocPrint(gpa, "\"direction\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ hidden, off, off + dir_bytes });
+    defer gpa.free(dir_entry);
+    try hdr_buf.appendSlice(gpa, dir_entry);
+    off += dir_bytes;
+    if (gate != null) {
+        const g_entry = try std.fmt.allocPrint(gpa, ",\"gate\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ hidden, off, off + dir_bytes });
+        defer gpa.free(g_entry);
+        try hdr_buf.appendSlice(gpa, g_entry);
+        off += dir_bytes;
+    }
+    if (inject != null) {
+        const i_entry = try std.fmt.allocPrint(gpa, ",\"inject\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ hidden, off, off + dir_bytes });
+        defer gpa.free(i_entry);
+        try hdr_buf.appendSlice(gpa, i_entry);
+        off += dir_bytes;
+    }
+    try hdr_buf.appendSlice(gpa, "}");
 
-    const total_data = if (gate != null) dir_bytes * 2 else dir_bytes;
-    const buf = try gpa.alloc(u8, 8 + header.len + total_data);
+    const buf = try gpa.alloc(u8, 8 + hdr_buf.items.len + off);
     defer gpa.free(buf);
-    std.mem.writeInt(u64, buf[0..8], header.len, .little);
-    @memcpy(buf[8 .. 8 + header.len], header);
-    const data_start = 8 + header.len;
-    @memcpy(buf[data_start .. data_start + dir_bytes], std.mem.sliceAsBytes(direction));
+    std.mem.writeInt(u64, buf[0..8], hdr_buf.items.len, .little);
+    @memcpy(buf[8 .. 8 + hdr_buf.items.len], hdr_buf.items);
+    var cursor: usize = 8 + hdr_buf.items.len;
+    @memcpy(buf[cursor .. cursor + dir_bytes], std.mem.sliceAsBytes(direction));
+    cursor += dir_bytes;
     if (gate) |gv| {
-        @memcpy(buf[data_start + dir_bytes .. data_start + dir_bytes * 2], std.mem.sliceAsBytes(gv));
+        @memcpy(buf[cursor .. cursor + dir_bytes], std.mem.sliceAsBytes(gv));
+        cursor += dir_bytes;
+    }
+    if (inject) |iv| {
+        @memcpy(buf[cursor .. cursor + dir_bytes], std.mem.sliceAsBytes(iv));
     }
     try dir.writeFile(io, .{ .sub_path = "direction.safetensors", .data = buf });
 }
@@ -665,7 +745,8 @@ test "ablation_extract: computeMeanDiff + fitGate + writeProfile round-trips thr
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const out_dir = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
     const sha: [64]u8 = @splat('a');
-    try writeProfile(testing.allocator, testing.io, out_dir, 4, &sha, &dir, &gate, 0.5, 16.0);
+    const inj = [_]f32{ 0.1, -0.2, 0.3, 0.0 };
+    try writeProfile(testing.allocator, testing.io, out_dir, 4, &sha, &dir, &gate, &inj, 22, 0.5, 16.0);
 
     const manifest = try tmp.dir.readFileAlloc(testing.io, "manifest.json", testing.allocator, .limited(4096));
     defer testing.allocator.free(manifest);
@@ -679,6 +760,8 @@ test "ablation_extract: computeMeanDiff + fitGate + writeProfile round-trips thr
     try testing.expectEqual(@as(usize, 4), prof.direction.len);
     try testing.expect(prof.gate != null);
     try testing.expectEqual(@as(usize, 4), prof.gate.?.len);
+    try testing.expect(prof.inject != null);
+    try testing.expectEqual(@as(usize, 4), prof.inject.?.len);
     try testing.expectApproxEqAbs(@as(f32, 0.5), prof.margin, 1e-3);
     try testing.expectApproxEqAbs(@as(f32, 16.0), prof.sharp, 1e-3);
 }

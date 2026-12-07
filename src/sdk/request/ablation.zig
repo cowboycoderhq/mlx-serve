@@ -13,5 +13,7 @@ pub const Request = struct {
     inject: ?[]const f32 = null,
     /// Gate margin and sharpness for adaptive mode (`sigmoid(sharp * (y · gate - margin))`).
     margin: f32 = 0.0,
+    /// Optional target layer (`>= 0`) to apply residual steering to `h`; `< 0` = all residual writes.
+    target_layer: i32 = -1,
     sharp: f32 = 16.0,
 };
