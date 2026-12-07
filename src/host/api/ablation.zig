@@ -667,6 +667,16 @@ pub fn classifyUserFeedback(text: []const u8) FeedbackKind {
         "be casual",
         "always start with",
         "always include",
+        "always use ",
+        "always give ",
+        "always show ",
+        "always end with",
+        "always respond ",
+        "always answer ",
+        "never use ",
+        "don't use ",
+        "dont use ",
+        "stop using ",
         "stop being so ",
         "stop being overly ",
         "don't be so ",
@@ -692,12 +702,15 @@ pub fn classifyUserFeedback(text: []const u8) FeedbackKind {
 
     const scope_markers = [_][]const u8{
         "when ",
+        "whenever ",
         "while ",
         "during ",
         "for code",
         "for emails",
         "for summaries",
         "for technical",
+        "for recipes",
+        "for sql",
         "in code",
         "about code",
         "explaining ",
@@ -706,6 +719,8 @@ pub fn classifyUserFeedback(text: []const u8) FeedbackKind {
         "reviewing ",
         "debugging ",
         "summarizing ",
+        "answering ",
+        "giving ",
         "on every ",
         "in all ",
     };
@@ -776,7 +791,7 @@ fn buildLiveRulesDirective(allocator: std.mem.Allocator, io: std.Io, live_dir: [
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    out.appendSlice(allocator, "[Learned user preferences — apply a rule ONLY when the user's request matches that rule's exact scope; never apply to math, logic, or unrelated topics:]") catch return null;
+    out.appendSlice(allocator, "[Mandatory user preferences — check EVERY rule below before answering; whenever the user's request relates to a rule's topic or domain, you MUST follow that rule strictly; ignore rules for unrelated topics:]") catch return null;
     var it = std.mem.splitScalar(u8, trimmed, '\n');
     while (it.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
