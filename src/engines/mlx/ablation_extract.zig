@@ -107,32 +107,36 @@ fn runFeedbackCore(
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // 1. Ask the model to synthesize contrastive POS (unwanted behavior) / NEG (desired or unrelated) prompts.
+    // 1. Ask the model to synthesize contrastive POS/NEG prompts AND domain trigger keywords (`KEYS: ...`).
     const gen_prompt = if (req.context.len > 0)
         try std.fmt.allocPrint(
             a,
             "User feedback: \"{s}\"\nTarget context: \"{s}\"\n" ++
-                "Generate 6 short prompts (prefix each with `POS: `) in the target context that would trigger the unwanted behavior, " ++
-                "and 6 short prompts (prefix each with `NEG: `) that are either outside the target context or ask for the desired behavior. " ++
-                "One prompt per line, plain text only.",
+                "Output:\n" ++
+                "1) One line starting with `KEYS: ` followed by 14 comma-separated lowercase words or short phrases that specifically identify user prompts in this target context (no generic words like write, give, explain, help, make).\n" ++
+                "2) 6 short prompts (prefix each with `POS: `) in the target context.\n" ++
+                "3) 6 short prompts (prefix each with `NEG: `) on unrelated topics.\n" ++
+                "Plain text only, one item per line.",
             .{ req.feedback, req.context },
         )
     else
         try std.fmt.allocPrint(
             a,
             "User feedback: \"{s}\"\n" ++
-                "Generate 6 short prompts (prefix each with `POS: `) that would trigger the unwanted behavior described in the feedback, " ++
-                "and 6 short prompts (prefix each with `NEG: `) that are unrelated general topics or ask for the opposite desired behavior. " ++
-                "One prompt per line, plain text only.",
+                "Output:\n" ++
+                "1) One line starting with `KEYS: ` followed by 14 comma-separated lowercase words or short phrases that specifically identify user prompts matching the context in this feedback (no generic words like write, give, explain, help, make).\n" ++
+                "2) 6 short prompts (prefix each with `POS: `) in that context.\n" ++
+                "3) 6 short prompts (prefix each with `NEG: `) on unrelated topics.\n" ++
+                "Plain text only, one item per line.",
             .{req.feedback},
         );
-    const raw = try generateGreedyIsolated(gpa, xfm, b, tok, chat_cfg, gen_prompt, 320);
+    const raw = try generateGreedyIsolated(gpa, xfm, b, tok, chat_cfg, gen_prompt, 380);
     defer gpa.free(raw);
 
     var pos_list: std.ArrayList([]const u8) = .empty;
     var neg_list: std.ArrayList([]const u8) = .empty;
-    try parseContrastiveLines(a, raw, &pos_list, &neg_list);
-
+    var keys_line: []const u8 = "";
+    try parseContrastiveLines(a, raw, &pos_list, &neg_list, &keys_line);
     // Deterministic fallback if the model emitted fewer than 2 of either class.
     if (pos_list.items.len < 2) {
         const ctx_lbl = if (req.context.len > 0) req.context else "this topic";
@@ -224,6 +228,11 @@ fn runFeedbackCore(
     const sha_hex = std.fmt.bytesToHex(sha_raw, .lower);
 
     try writeProfile(gpa, io, req.out_dir, hidden, &sha_hex, dir, gate, inj, @intCast(layer), req.margin, req.sharp);
+    if (keys_line.len > 0) {
+        const kp = try std.fs.path.join(gpa, &.{ req.out_dir, "keywords.txt" });
+        defer gpa.free(kp);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = kp, .data = keys_line }) catch {};
+    }
     out.* = .{
         .layer = layer,
         .hidden = @intCast(hidden),
@@ -235,12 +244,15 @@ fn runFeedbackCore(
     };
 }
 
-pub fn parseContrastiveLines(a: Allocator, raw: []const u8, pos: *std.ArrayList([]const u8), neg: *std.ArrayList([]const u8)) !void {
+pub fn parseContrastiveLines(a: Allocator, raw: []const u8, pos: *std.ArrayList([]const u8), neg: *std.ArrayList([]const u8), keys_out: *[]const u8) !void {
     var it = std.mem.splitScalar(u8, raw, '\n');
     while (it.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r-*•0123456789.)");
         if (t.len < 6) continue;
-        if (std.ascii.startsWithIgnoreCase(t, "POS:")) {
+        if (std.ascii.startsWithIgnoreCase(t, "KEYS:")) {
+            const v = std.mem.trim(u8, t[5..], " \t\"'.");
+            if (v.len >= 3) keys_out.* = try a.dupe(u8, v);
+        } else if (std.ascii.startsWithIgnoreCase(t, "POS:")) {
             const v = std.mem.trim(u8, t[4..], " \t\"'");
             if (v.len >= 4 and pos.items.len < 8) try pos.append(a, try a.dupe(u8, v));
         } else if (std.ascii.startsWithIgnoreCase(t, "NEG:")) {

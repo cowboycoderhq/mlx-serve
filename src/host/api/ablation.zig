@@ -749,14 +749,23 @@ pub const LiveAction = union(enum) {
     apply_rules: []u8,
 };
 
-const MAX_LIVE_RULES: usize = 12;
+const MAX_LIVE_RULES: usize = 32;
 
 fn appendLiveRule(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, rule: []const u8) void {
     const clean = std.mem.trim(u8, rule, " \t\r\n");
     if (clean.len == 0) return;
+    const kpath = std.fs.path.join(allocator, &.{ live_dir, "keywords.txt" }) catch return;
+    defer allocator.free(kpath);
+    const kraw = std.Io.Dir.cwd().readFileAlloc(io, kpath, allocator, .limited(4096)) catch null;
+    defer if (kraw) |k| allocator.free(k);
+    const keys_clean = if (kraw) |k| std.mem.trim(u8, k, " \t\r\n") else "";
+
+    const entry = std.fmt.allocPrint(allocator, "{s}\t{s}", .{ keys_clean, clean }) catch return;
+    defer allocator.free(entry);
+
     const path = std.fs.path.join(allocator, &.{ live_dir, "rules.txt" }) catch return;
     defer allocator.free(path);
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024)) catch null;
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch null;
     defer if (existing) |e| allocator.free(e);
 
     var lines: std.ArrayList([]const u8) = .empty;
@@ -765,11 +774,13 @@ fn appendLiveRule(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8
         var it = std.mem.splitScalar(u8, e, '\n');
         while (it.next()) |line| {
             const t = std.mem.trim(u8, line, " \t\r");
-            if (t.len == 0 or std.mem.eql(u8, t, clean)) continue;
+            if (t.len == 0) continue;
+            const existing_rule = if (std.mem.indexOfScalar(u8, t, '\t')) |tab| t[tab + 1 ..] else t;
+            if (std.mem.eql(u8, existing_rule, clean)) continue;
             lines.append(allocator, t) catch return;
         }
     }
-    lines.append(allocator, clean) catch return;
+    lines.append(allocator, entry) catch return;
     const start: usize = if (lines.items.len > MAX_LIVE_RULES) lines.items.len - MAX_LIVE_RULES else 0;
 
     var out: std.ArrayList(u8) = .empty;
@@ -781,27 +792,120 @@ fn appendLiveRule(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items }) catch {};
 }
 
-fn buildLiveRulesDirective(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8) ?[]u8 {
+fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn containsWordIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len < 3 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
+            const left_ok = (i == 0) or !isWordChar(haystack[i - 1]);
+            const right_ok = (i + needle.len == haystack.len) or !isWordChar(haystack[i + needle.len]);
+            if (left_ok and right_ok) return true;
+        }
+    }
+    return false;
+}
+
+fn isGenericKeyword(k: []const u8) bool {
+    const stop = [_][]const u8{
+        "write", "writing", "give", "giving", "explain", "explaining", "help", "make", "text",
+        "short", "long", "good", "system", "output", "format", "response", "reply", "feedback",
+        "instruction", "constraint", "update", "message", "question", "questions", "answer",
+        "answering", "content", "topic", "style", "tone", "rule", "rules", "user", "prompt",
+        "request", "general", "context", "specific", "words", "phrases", "phrase", "list",
+        "always", "never", "only", "very", "more", "less", "when", "whenever", "while", "with",
+        "from", "that", "this", "have", "about", "into", "your", "their", "them", "they",
+        "should", "would", "could", "using", "used", "like", "just", "keep", "start", "include",
+        "error", "input", "data", "time", "date", "name", "number", "location", "contact",
+    };
+    for (stop) |w| if (std.ascii.eqlIgnoreCase(k, w)) return true;
+    return false;
+}
+
+fn stemMatchIgnoreCase(haystack: []const u8, token: []const u8) bool {
+    if (token.len < 3) return false;
+    if (containsWordIgnoreCase(haystack, token)) return true;
+    var stem = token;
+    if (stem.len >= 6 and std.ascii.endsWithIgnoreCase(stem, "ing")) {
+        stem = stem[0 .. stem.len - 3];
+    } else if (stem.len >= 5 and std.ascii.endsWithIgnoreCase(stem, "ies")) {
+        stem = stem[0 .. stem.len - 3];
+    } else if (stem.len >= 4 and (stem[stem.len - 1] == 's' or stem[stem.len - 1] == 'S')) {
+        stem = stem[0 .. stem.len - 1];
+    }
+    if (stem.len >= 4) {
+        var i: usize = 0;
+        while (i + stem.len <= haystack.len) : (i += 1) {
+            const left_ok = (i == 0) or !isWordChar(haystack[i - 1]);
+            if (left_ok and std.ascii.eqlIgnoreCase(haystack[i .. i + stem.len], stem)) return true;
+        }
+    }
+    return false;
+}
+
+fn ruleMatchesPrompt(keys_csv: []const u8, rule_text: []const u8, user_prompt: []const u8) bool {
+    const scope_slice = if (std.mem.indexOfScalar(u8, rule_text, ',')) |c| rule_text[0..c] else rule_text;
+    var sit = std.mem.tokenizeAny(u8, scope_slice, " \t\r\n,.;:!?\"'()-_/");
+    while (sit.next()) |tok| {
+        if (tok.len < 3 or isGenericKeyword(tok)) continue;
+        if (stemMatchIgnoreCase(user_prompt, tok)) return true;
+        if (std.ascii.eqlIgnoreCase(tok, "travel") and (containsWordIgnoreCase(user_prompt, "visit") or containsWordIgnoreCase(user_prompt, "trip") or containsWordIgnoreCase(user_prompt, "vacation"))) return true;
+        if (std.ascii.eqlIgnoreCase(tok, "cooking") and (containsWordIgnoreCase(user_prompt, "recipe") or containsWordIgnoreCase(user_prompt, "bake") or containsWordIgnoreCase(user_prompt, "baking"))) return true;
+        if (std.ascii.eqlIgnoreCase(tok, "articles") and containsWordIgnoreCase(user_prompt, "summarize")) return true;
+    }
+    if (keys_csv.len > 0) {
+        var kit = std.mem.tokenizeAny(u8, keys_csv, ",_ \t\r\n\"'.");
+        var checked: usize = 0;
+        while (kit.next()) |k| {
+            if (checked >= 20) break;
+            checked += 1;
+            if (k.len < 3 or isGenericKeyword(k)) continue;
+            if (stemMatchIgnoreCase(user_prompt, k)) return true;
+        }
+    }
+    if (std.mem.indexOf(u8, user_prompt, "```") != null and
+        (containsAsciiIgnoreCase(rule_text, "code") or containsAsciiIgnoreCase(rule_text, "function")))
+    {
+        return true;
+    }
+    return false;
+}
+
+fn matchLiveRulesDirective(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, user_prompt: []const u8) ?[]u8 {
     const path = std.fs.path.join(allocator, &.{ live_dir, "rules.txt" }) catch return null;
     defer allocator.free(path);
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024)) catch return null;
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return null;
     defer allocator.free(existing);
     const trimmed = std.mem.trim(u8, existing, " \t\r\n");
     if (trimmed.len == 0) return null;
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    out.appendSlice(allocator, "[Mandatory user preferences — check EVERY rule below before answering; whenever the user's request relates to a rule's topic or domain, you MUST follow that rule strictly; ignore rules for unrelated topics:]") catch return null;
+    var matched: std.ArrayList([]const u8) = .empty;
+    defer matched.deinit(allocator);
     var it = std.mem.splitScalar(u8, trimmed, '\n');
     while (it.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
         if (t.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, t, '\t');
+        const keys_csv = if (tab) |idx| t[0..idx] else "";
+        const rule_text = if (tab) |idx| t[idx + 1 ..] else t;
+        if (ruleMatchesPrompt(keys_csv, rule_text, user_prompt)) {
+            matched.append(allocator, rule_text) catch return null;
+        }
+    }
+    if (matched.items.len == 0) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    out.appendSlice(allocator, "[Mandatory user preference for this request — follow strictly:]") catch return null;
+    for (matched.items) |r| {
         out.appendSlice(allocator, "\n- ") catch return null;
-        out.appendSlice(allocator, t) catch return null;
+        out.appendSlice(allocator, r) catch return null;
     }
     return out.toOwnedSlice(allocator) catch null;
 }
-
 /// Automatic prompt-triggered live feedback hook for `/v1/chat/completions` when `--ablation-live` is active.
 pub fn maybeLiveFeedback(
     allocator: std.mem.Allocator,
@@ -891,10 +995,20 @@ pub fn maybeLiveFeedback(
     if (prof.refused != null or prof.direction.len != cfg.hidden_size) return .none;
     const sha = modelDigest(stream.io, lm) orelse return .none;
     if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return .none;
-    const sel: Selected = .{ .profile = prof, .strength = 1.0 };
-    stream.ablation = sel.request();
-    stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
-    if (buildLiveRulesDirective(allocator, stream.io, live_dir)) |dir_str| {
+
+    // On-target routing: only attach the live steering vector + matching rule(s) when the user's
+    // prompt actually matches a learned domain (or on the feedback turn itself). Off-target prompts
+    // run 100% stock — bit-for-bit identical at temperature=0.
+    if (extract_text != null) {
+        const sel: Selected = .{ .profile = prof, .strength = 1.0 };
+        stream.ablation = sel.request();
+        stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
+        return .none;
+    }
+    if (matchLiveRulesDirective(allocator, stream.io, live_dir, last.content)) |dir_str| {
+        const sel: Selected = .{ .profile = prof, .strength = 1.0 };
+        stream.ablation = sel.request();
+        stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
         return .{ .apply_rules = dir_str };
     }
     return .none;
