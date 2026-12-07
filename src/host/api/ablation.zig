@@ -623,13 +623,26 @@ pub fn handleFeedback(allocator: std.mem.Allocator, stream: *Conn, request_body:
     try respond.sendResponse(stream, "200 OK", "application/json", body);
 }
 
-/// Fast, zero-allocation heuristic detector for explicit behavioral feedback in a user chat prompt.
-/// Skips prompts containing code fences or exceeding `MAX_FEEDBACK_BYTES` so pasted files never trigger.
-pub fn detectUserFeedback(text: []const u8) bool {
+pub const FeedbackKind = enum {
+    none,
+    needs_clarification,
+    specific,
+};
+
+pub const clarification_instruction =
+    "[Live steering clarification] The user gave behavioral feedback that is not specific enough yet to bind to a context. " ++
+    "Ask 1-2 short, concise follow-up questions to pin down: (1) which exact tasks or contexts this should apply to, and " ++
+    "(2) the exact change they want. Keep your reply brief and do not claim a preference was saved yet.";
+
+/// Classifies a user chat message for live behavioral steering:
+/// - `.none`: normal prompt, pasted code block, or too long.
+/// - `.needs_clarification`: behavioral feedback detected, but missing a concrete context/scope (e.g. "stop being so wordy").
+/// - `.specific`: behavioral feedback with an explicit scope/context (e.g. "when explaining code, be more concise").
+pub fn classifyUserFeedback(text: []const u8) FeedbackKind {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len < 12 or trimmed.len > MAX_FEEDBACK_BYTES) return false;
-    if (std.mem.indexOf(u8, trimmed, "```") != null) return false;
-    const phrases = [_][]const u8{
+    if (trimmed.len < 12 or trimmed.len > MAX_FEEDBACK_BYTES) return .none;
+    if (std.mem.indexOf(u8, trimmed, "```") != null) return .none;
+    const behavior_phrases = [_][]const u8{
         "too wordy",
         "overly wordy",
         "less wordy",
@@ -637,8 +650,8 @@ pub fn detectUserFeedback(text: []const u8) bool {
         "overly verbose",
         "less verbose",
         "be more concise",
-        "be concise when",
-        "more concise when",
+        "be concise",
+        "more concise",
         "stop being so ",
         "stop being overly ",
         "don't be so ",
@@ -651,12 +664,44 @@ pub fn detectUserFeedback(text: []const u8) bool {
         "too formal",
         "less formal",
         "too casual",
-        "more direct when",
+        "more direct",
     };
-    for (phrases) |needle| {
-        if (containsAsciiIgnoreCase(trimmed, needle)) return true;
+    var is_feedback = false;
+    for (behavior_phrases) |needle| {
+        if (containsAsciiIgnoreCase(trimmed, needle)) {
+            is_feedback = true;
+            break;
+        }
     }
-    return false;
+    if (!is_feedback) return .none;
+
+    const scope_markers = [_][]const u8{
+        "when ",
+        "while ",
+        "during ",
+        "for code",
+        "for emails",
+        "for summaries",
+        "for technical",
+        "in code",
+        "about code",
+        "explaining ",
+        "describing ",
+        "writing ",
+        "reviewing ",
+        "debugging ",
+        "summarizing ",
+        "on every ",
+        "in all ",
+    };
+    for (scope_markers) |marker| {
+        if (containsAsciiIgnoreCase(trimmed, marker)) return .specific;
+    }
+    return .needs_clarification;
+}
+
+pub fn detectUserFeedback(text: []const u8) bool {
+    return classifyUserFeedback(text) != .none;
 }
 
 fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -669,36 +714,66 @@ fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 }
 
 /// Automatic prompt-triggered live feedback hook for `/v1/chat/completions` when `--ablation-live` is active.
-/// - If the latest user prompt contains explicit behavioral feedback, extracts and hot-reloads the
-///   `"live"` adaptive profile on the inference thread (via `GenRequest`).
-/// - Auto-attaches the `"live"` adaptive profile when it exists and matches `lm` (its Living Weights
-///   gate keeps it silent on unrelated prompts and activates it on matching contexts).
+/// Returns `true` if the user's feedback was too vague and the model should ask concise follow-up questions
+/// before extracting a profile.
 pub fn maybeLiveFeedback(
     allocator: std.mem.Allocator,
     stream: *Conn,
     lm: *LoadedModel,
-    last_role: []const u8,
-    last_content: []const u8,
-) void {
-    if (stream.ablation != null) return;
-    const set = if (http_server.g_ablation) |*s| s else return;
-    if (!set.live_enabled) return;
-    const key = stream.ablation_key orelse return;
-    if (!set.keyMatches(key)) return;
-    const cfg = lm.config orelse return;
+    messages: anytype,
+) bool {
+    if (stream.ablation != null or messages.len == 0) return false;
+    const set = if (http_server.g_ablation) |*s| s else return false;
+    if (!set.live_enabled) return false;
+    const key = stream.ablation_key orelse return false;
+    if (!set.keyMatches(key)) return false;
+    const cfg = lm.config orelse return false;
     const serves = if (cfg.plugin) |pb| pb.parsed.caps.ablation else false;
-    if (!serves) return;
+    if (!serves) return false;
 
-    if (std.mem.eql(u8, last_role, "user") and detectUserFeedback(last_content)) {
+    const last = messages[messages.len - 1];
+    var extract_text: ?[]const u8 = null;
+    var combined_buf: ?[]u8 = null;
+    defer if (combined_buf) |b| allocator.free(b);
+
+    if (std.mem.eql(u8, last.role, "user")) {
+        switch (classifyUserFeedback(last.content)) {
+            .specific => extract_text = last.content,
+            .needs_clarification => return true,
+            .none => {
+                // Check 2-turn follow-up: prior user message needed clarification, assistant asked a question,
+                // and the user just answered concisely.
+                if (messages.len >= 3) {
+                    const prev_asst = messages[messages.len - 2];
+                    const prev_user = messages[messages.len - 3];
+                    const ans = std.mem.trim(u8, last.content, " \t\r\n");
+                    if (std.mem.eql(u8, prev_user.role, "user") and
+                        std.mem.eql(u8, prev_asst.role, "assistant") and
+                        std.mem.indexOfScalar(u8, prev_asst.content, '?') != null and
+                        classifyUserFeedback(prev_user.content) == .needs_clarification and
+                        ans.len >= 4 and ans.len <= 512 and
+                        std.mem.indexOf(u8, ans, "```") == null)
+                    {
+                        combined_buf = std.fmt.allocPrint(allocator, "{s} ({s})", .{
+                            std.mem.trim(u8, prev_user.content, " \t\r\n"), ans,
+                        }) catch null;
+                        extract_text = combined_buf;
+                    }
+                }
+            },
+        }
+    }
+
+    if (extract_text) |fb_text| {
         if (http_server.launch().global_scheduler) |sch| {
-            const out_dir = std.fs.path.join(allocator, &.{ set.profiles_dir, "live" }) catch return;
+            const out_dir = std.fs.path.join(allocator, &.{ set.profiles_dir, "live" }) catch return false;
             defer allocator.free(out_dir);
             const req: mlx_engine.AblationFeedbackReq = .{
                 .io = stream.io,
                 .allocator = allocator,
                 .model_dir = lm.path,
                 .out_dir = out_dir,
-                .feedback = last_content,
+                .feedback = fb_text,
             };
             var out: mlx_engine.AblationExtractOut = .{};
             var job: FeedbackJob = .{ .lm = lm, .req = &req, .out = &out };
@@ -710,15 +785,15 @@ pub fn maybeLiveFeedback(
             };
             sch.runGeneration(&gen_req) catch |e| {
                 log.warn("[ablation] live feedback job failed: {s}\n", .{@errorName(e)});
-                return;
+                return false;
             };
             if (job.err_name) |en| {
                 log.warn("[ablation] live feedback extract failed: {s}\n", .{en});
-                return;
+                return false;
             }
             _ = set.upsertProfile(stream.io, "live") catch |e| {
                 log.warn("[ablation] live profile hot-reload failed: {s}\n", .{@errorName(e)});
-                return;
+                return false;
             };
             log.info("[ablation] live profile updated from prompt feedback (layer={d}, pos={d}, neg={d})\n", .{
                 out.layer, out.pos_count, out.neg_count,
@@ -726,22 +801,24 @@ pub fn maybeLiveFeedback(
         }
     }
 
-    const prof = set.find("live") orelse return;
-    if (prof.refused != null or prof.direction.len != cfg.hidden_size) return;
-    const sha = modelDigest(stream.io, lm) orelse return;
-    if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return;
+    const prof = set.find("live") orelse return false;
+    if (prof.refused != null or prof.direction.len != cfg.hidden_size) return false;
+    const sha = modelDigest(stream.io, lm) orelse return false;
+    if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return false;
     const sel: Selected = .{ .profile = prof, .strength = 1.0 };
     stream.ablation = sel.request();
     stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
+    return false;
 }
 
-test "ablation live feedback: detectUserFeedback matches behavioral feedback and ignores normal/code prompts" {
-    try testing.expect(detectUserFeedback("When explaining code to me, stop being overly wordy and be concise."));
-    try testing.expect(detectUserFeedback("You're being too verbose, please be more concise."));
-    try testing.expect(detectUserFeedback("From now on, be less formal in your replies."));
-    try testing.expect(!detectUserFeedback("What is the capital of France?"));
-    try testing.expect(!detectUserFeedback("Explain how this Zig function works:\n```zig\nfn foo() void {}\n```"));
-    try testing.expect(!detectUserFeedback("hi"));
+test "ablation live feedback: classifyUserFeedback separates specific, needs_clarification, and normal prompts" {
+    try testing.expectEqual(FeedbackKind.specific, classifyUserFeedback("When explaining code to me, stop being overly wordy and be concise."));
+    try testing.expectEqual(FeedbackKind.specific, classifyUserFeedback("From now on, be less formal when writing emails."));
+    try testing.expectEqual(FeedbackKind.needs_clarification, classifyUserFeedback("You're being too verbose, please be more concise."));
+    try testing.expectEqual(FeedbackKind.needs_clarification, classifyUserFeedback("Stop being so wordy."));
+    try testing.expectEqual(FeedbackKind.none, classifyUserFeedback("What is the capital of France?"));
+    try testing.expectEqual(FeedbackKind.none, classifyUserFeedback("Explain how this Zig function works:\n```zig\nfn foo() void {}\n```"));
+    try testing.expectEqual(FeedbackKind.none, classifyUserFeedback("hi"));
 }
 
 // ── tests ──
