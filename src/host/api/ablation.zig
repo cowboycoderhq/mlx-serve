@@ -630,9 +630,10 @@ pub const FeedbackKind = enum {
 };
 
 pub const clarification_instruction =
-    "[Live steering clarification] The user gave behavioral feedback that is not specific enough yet to bind to a context. " ++
-    "Ask 1-2 short, concise follow-up questions to pin down: (1) which exact tasks or contexts this should apply to, and " ++
-    "(2) the exact change they want. Keep your reply brief and do not claim a preference was saved yet.";
+    "IMPORTANT — LIVE STEERING CLARIFICATION REQUIRED: The user's latest message is broad behavioral feedback without a specific context. " ++
+    "Do NOT re-answer earlier questions yet. Instead, reply ONLY with 1-2 brief follow-up questions (ending in '?') asking: " ++
+    "(1) which exact tasks or contexts this preference should apply to (e.g. code explanations, emails, all replies), and " ++
+    "(2) what exact style/format they want.";
 
 /// Classifies a user chat message for live behavioral steering:
 /// - `.none`: normal prompt, pasted code block, or too long.
@@ -652,6 +653,10 @@ pub fn classifyUserFeedback(text: []const u8) FeedbackKind {
         "be more concise",
         "be concise",
         "more concise",
+        "keep it short",
+        "keep responses short",
+        "be brief",
+        "more brief",
         "stop being so ",
         "stop being overly ",
         "don't be so ",
@@ -749,7 +754,6 @@ pub fn maybeLiveFeedback(
                     const ans = std.mem.trim(u8, last.content, " \t\r\n");
                     if (std.mem.eql(u8, prev_user.role, "user") and
                         std.mem.eql(u8, prev_asst.role, "assistant") and
-                        std.mem.indexOfScalar(u8, prev_asst.content, '?') != null and
                         classifyUserFeedback(prev_user.content) == .needs_clarification and
                         ans.len >= 4 and ans.len <= 512 and
                         std.mem.indexOf(u8, ans, "```") == null)
