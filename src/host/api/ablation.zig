@@ -54,6 +54,7 @@ pub const Set = struct {
     key_digest: [32]u8,
     profiles_dir: []const u8 = "",
     live_enabled: bool = false,
+    router_model_dir: ?[]const u8 = null,
     mu: std.Io.Mutex = .init,
 
     pub fn deinit(self: *Set) void {
@@ -1032,6 +1033,7 @@ pub fn maybeLiveFeedback(
             .allocator = allocator,
             .user_prompt = user_text,
             .rules = rules.items,
+            .router_model_dir = set.router_model_dir,
         };
         var rjob: RouteJob = .{ .lm = lm, .req = &rreq, .out = &route_out };
         var rgen: GenRequest = .{

@@ -110,6 +110,74 @@ var g_route_prefix: RoutePrefixCache = .{};
 var g_route_lru: [64]RouteLruEntry = @splat(.{});
 var g_route_lru_next: usize = 0;
 
+const CachedRouterModel = struct {
+    dir: []u8 = &.{},
+    config: model_mod.ModelConfig = undefined,
+    tok: tokenizer_mod.Tokenizer = undefined,
+    chat_cfg: chat_mod.ChatConfig = undefined,
+    xfm: Transformer = undefined,
+    loaded: bool = false,
+    failed: bool = false,
+
+    fn ensureLoaded(self: *CachedRouterModel, io: std.Io, dir: []const u8) bool {
+        if (self.loaded and std.mem.eql(u8, self.dir, dir)) return true;
+        if (self.failed and std.mem.eql(u8, self.dir, dir)) return false;
+        const ca = std.heap.c_allocator;
+        if (self.loaded) {
+            g_route_prefix.clear();
+            self.xfm.deinit();
+            self.chat_cfg.deinit();
+            self.tok.deinit();
+            self.config.deinit(ca);
+            self.loaded = false;
+        }
+        if (self.dir.len > 0) {
+            ca.free(self.dir);
+            self.dir = &.{};
+        }
+        self.dir = ca.dupe(u8, dir) catch return false;
+        self.failed = true;
+        var cfg = model_mod.parseConfig(io, ca, dir) catch |e| {
+            log.warn("[ablation] router model parseConfig failed ({s}): {s}\n", .{ dir, @errorName(e) });
+            return false;
+        };
+        if (cfg.plugin == null) {
+            log.warn("[ablation] router model has no plugin: {s}\n", .{dir});
+            cfg.deinit(ca);
+            return false;
+        }
+        var tok = tokenizer_mod.loadTokenizerAny(io, ca, dir) catch |e| {
+            log.warn("[ablation] router model tokenizer failed: {s}\n", .{@errorName(e)});
+            cfg.deinit(ca);
+            return false;
+        };
+        var chat_cfg = chat_mod.loadChatConfig(io, ca, dir) catch |e| {
+            log.warn("[ablation] router model chat_config failed: {s}\n", .{@errorName(e)});
+            tok.deinit();
+            cfg.deinit(ca);
+            return false;
+        };
+        cfg.applyTokenizer(&tok, chat_cfg.eos_token);
+        const xfm = plugin_driver.loadWith(io, ca, &cfg, dir, mlx.gpuStream(), null) catch |e| {
+            log.warn("[ablation] router model load failed: {s}\n", .{@errorName(e)});
+            chat_cfg.deinit();
+            tok.deinit();
+            cfg.deinit(ca);
+            return false;
+        };
+        self.config = cfg;
+        self.tok = tok;
+        self.chat_cfg = chat_cfg;
+        self.xfm = xfm;
+        self.loaded = true;
+        self.failed = false;
+        log.info("[ablation] loaded dedicated router model: {s}\n", .{dir});
+        return true;
+    }
+};
+
+var g_router_model: CachedRouterModel = .{};
+
 fn hashRules(rules: []const []const u8) u64 {
     var h = std.hash.Fnv1a_64.init();
     for (rules) |r| {
@@ -127,11 +195,12 @@ fn hashPrompt(prompt: []const u8) u64 {
 
 fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *host.AblationRouteOut) !void {
     const gpa = req.allocator;
-    const xfm = lm.transformer orelse return error.ModelNotLoaded;
-    const tok = lm.tokenizer orelse return error.ModelNotLoaded;
-    const chat_cfg = lm.chat_config orelse return error.ModelNotLoaded;
+    const io = local(req.io);
+    const use_router = if (req.router_model_dir) |rd| g_router_model.ensureLoaded(io, rd) else false;
+    const xfm = if (use_router) &g_router_model.xfm else (lm.transformer orelse return error.ModelNotLoaded);
+    const tok = if (use_router) &g_router_model.tok else (lm.tokenizer orelse return error.ModelNotLoaded);
+    const chat_cfg = if (use_router) &g_router_model.chat_cfg else (lm.chat_config orelse return error.ModelNotLoaded);
     const b = xfm.plugin orelse return error.PluginRequiredForAblation;
-
     const rules_h = hashRules(req.rules);
     const prompt_h = hashPrompt(req.user_prompt);
     for (g_route_lru) |e| {

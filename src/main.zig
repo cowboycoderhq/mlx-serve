@@ -873,6 +873,7 @@ pub fn main(init: std.process.Init) !void {
     var kv_attn_mode: server_mod.KvAttnMode = .auto;
     var ablation_profiles: ?[]const u8 = null;
     var ablation_live = false;
+    var ablation_router_model: ?[]const u8 = null;
     var ablation_key_file: ?[]const u8 = null;
     var api_key_file: ?[]const u8 = null;
     var api_key_given = false;
@@ -1438,6 +1439,9 @@ pub fn main(init: std.process.Init) !void {
             ablation_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--ablation-live")) {
             ablation_live = true;
+        } else if (std.mem.eql(u8, args[i], "--ablation-router-model") and i + 1 < args.len) {
+            i += 1;
+            ablation_router_model = args[i];
         } else if (std.mem.eql(u8, args[i], "--cache-transfer")) {
             cache_transfer_loopback = true;
         } else if (std.mem.eql(u8, args[i], "--cache-transfer-key-file") and i + 1 < args.len) {
@@ -1798,6 +1802,10 @@ pub fn main(init: std.process.Init) !void {
     if (ablation_live) {
         if (server_mod.g_ablation) |*s| {
             s.live_enabled = true;
+            if (ablation_router_model) |rm| {
+                s.router_model_dir = s.arena.allocator().dupe(u8, rm) catch std.process.exit(1);
+                log.info("[ablation] dedicated semantic router model: {s}\n", .{rm});
+            }
             log.info("[ablation] live feedback extraction enabled (POST /v1/ablation/feedback)\n", .{});
         } else {
             log.err("[ablation] --ablation-live requires --ablation-profiles and --ablation-key-file\n", .{});

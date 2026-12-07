@@ -245,6 +245,7 @@ pub const AblationRouteReq = struct {
     allocator: std.mem.Allocator,
     user_prompt: []const u8,
     rules: []const []const u8,
+    router_model_dir: ?[]const u8 = null,
 };
 
 pub const AblationRouteKind = enum(u8) { none, feedback_vague, feedback_specific, match_rules };
