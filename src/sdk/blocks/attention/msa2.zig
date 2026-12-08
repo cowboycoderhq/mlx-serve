@@ -2232,18 +2232,18 @@ test "msa2 gqaSparseAttentionWithCache: fused zero-copy Metal decode path (hd=25
         defer a.free(v_buf);
         @memset(q_buf, 0.0);
         for (0..h_q) |hi| {
-            q_buf[hi * d + 0] = 3.5;
-            q_buf[hi * d + 1] = 2.5;
+            q_buf[hi * d + 0] = 10.0;
+            q_buf[hi * d + 1] = 8.0;
         }
         fillDeterministic(rnd, k_buf);
         for (k_buf) |*x| x.* *= 0.04;
         fillDeterministic(rnd, v_buf);
         for (v_buf) |*x| x.* *= 0.04;
-        // Plant needle inside block 10 (token 165).
+        // Plant needle inside block 10 (token 165): dot*scale = 164/16 = 10.25 -> exp(10.25) >> 511 background.
         for (0..h_kv) |ki| {
             const base = (ki * l_max + 165) * d;
-            k_buf[base + 0] = 4.5;
-            k_buf[base + 1] = 3.5;
+            k_buf[base + 0] = 10.0;
+            k_buf[base + 1] = 8.0;
             v_buf[base + 2] = 6.0;
             v_buf[base + 3] = -5.0;
         }
