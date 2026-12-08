@@ -153,6 +153,7 @@ pub const testing = struct {
 /// change them. They run on the same MLX the server loads (the plugin's mlx-c calls resolve against it at load).
 pub const blocks = struct {
     pub const norms = struct {
+        pub const ablate_proj = @import("sdk/blocks/norms/ablate_proj.zig");
         pub const add_norm = @import("sdk/blocks/norms/add_norm.zig");
         pub const group_norm = @import("sdk/blocks/norms/group_norm.zig");
         pub const grouped_rms = @import("sdk/blocks/norms/grouped_rms.zig");

@@ -164,6 +164,7 @@ test {
     _ = @import("host/launch/budget.zig");
     _ = @import("host/registry/modality.zig");
     _ = @import("host/api/model_row_facts.zig");
+    _ = @import("sdk/blocks/norms/ablate_proj.zig");
     _ = @import("mlx/ffi.zig");
     _ = @import("testing/fake_engine.zig"); // the engine contract suite against the fake engines
     _ = @import("kit_header.zig"); // the C names a released header had

@@ -9,6 +9,7 @@ const ops = @import("../../mlx/ops.zig");
 const abi = @import("../../abi/plugin.zig");
 const block = @import("block.zig");
 const run_mod = @import("run.zig");
+const ablate_proj = @import("../blocks/norms/ablate_proj.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -88,16 +89,30 @@ pub fn Decoder(comptime spec: anytype) type {
                 c.layer = @intCast(i);
                 const normed = carried orelse try Norm.forward(&L.input_norm, &c, h);
                 var mixed = try blockOut(Mixer, &L.mixer, &c, normed);
-                if (all_layer_abl) mixed.x = try applyAblation(&lg, mixed.x, armed_abl.?);
-                const mid = try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
+                const mid = blk: {
+                    if (all_layer_abl and mixed.norm.ctx == null and @hasDecl(Seam, "midAblated")) {
+                        if (try Seam.midAblated(&c, h, mixed.x, Norm, &L.post_norm, armed_abl.?.spec())) |r| break :blk r;
+                    }
+                    if (all_layer_abl) mixed.x = try applyAblation(&lg, mixed.x, armed_abl.?);
+                    break :blk try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
+                };
                 var m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
-                if (all_layer_abl) m.x = try applyAblation(&lg, m.x, armed_abl.?);
                 const layer_hit = if (armed_abl) |ab| ab.target_layer == @as(i32, @intCast(i)) else false;
-                const next: ?*const Norm.Weights = if (per_layer or layer_hit) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
-                var end = try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
-                if (per_layer) end.h = try Hooks.perLayer(&w.extra, &c, end.h);
-                if (layer_hit) end.h = try applyAblation(&lg, end.h, armed_abl.?);
-
+                const next_norm: ?*const Norm.Weights = if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
+                const end = blk: {
+                    if (all_layer_abl and m.norm.ctx == null and !per_layer and @hasDecl(Seam, "endAblated")) {
+                        if (try Seam.endAblated(&c, mid.h, m.x, Norm, next_norm, armed_abl.?.spec(), false)) |r| break :blk r;
+                    }
+                    if (layer_hit and m.norm.ctx == null and !per_layer and @hasDecl(Seam, "endAblated")) {
+                        if (try Seam.endAblated(&c, mid.h, m.x, Norm, next_norm, armed_abl.?.spec(), true)) |r| break :blk r;
+                    }
+                    if (all_layer_abl) m.x = try applyAblation(&lg, m.x, armed_abl.?);
+                    const next: ?*const Norm.Weights = if (per_layer or layer_hit) null else next_norm;
+                    var e = try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
+                    if (per_layer) e.h = try Hooks.perLayer(&w.extra, &c, e.h);
+                    if (layer_hit) e.h = try applyAblation(&lg, e.h, armed_abl.?);
+                    break :blk e;
+                };
                 c.g = g;
                 const old_h = h;
                 h = try g.keep(end.h);
@@ -124,19 +139,26 @@ pub fn Decoder(comptime spec: anytype) type {
 }
 
 const ArmedAblation = struct {
-    /// `[slots, 1, hidden]` f32 unit direction.
-    r: Array,
-    /// `[slots, 1, 1]` f32 strength in [0, 1].
-    s: Array,
-    /// Optional `[slots, 1, hidden]` f32 adaptive gate vector (Living Weights trigger).
-    gate: ?Array = null,
-    /// Optional `[slots, 1, hidden]` f32 replacement injection vector.
-    inject: ?Array = null,
-    /// `[slots, 1, 1]` f32 gate margin and sharpness (only set when `gate != null`).
-    margin: Array = .{},
-    sharp: Array = .{},
+    /// `[slots, hidden]` f32 unit direction (zero-copy when already f32).
+    r_2d: Array,
+    /// `[slots, 3]` f32 `{strength, margin, sharp}` (cached for `slots == 1`).
+    params: Array,
+    /// Optional `[slots, hidden]` f32 adaptive gate vector (Living Weights trigger).
+    gate_2d: ?Array = null,
+    /// Optional `[slots, hidden]` f32 replacement injection vector.
+    inject_2d: ?Array = null,
+    /// Host slices retained for the CPU/unfused fallback path only.
+    strengths: []const f32,
+    margins: []const f32,
+    sharps: []const f32,
+    slots: c_int,
+    hidden: c_int,
     /// `< 0` = all residual writes; `>= 0` = apply once to `h` at layer `target_layer`.
     target_layer: i32 = -1,
+
+    fn spec(self: ArmedAblation) ablate_proj.Spec {
+        return .{ .r = self.r_2d, .params = self.params, .gate = self.gate_2d, .inject = self.inject_2d };
+    }
 };
 
 fn armAblation(g: *Graph, ab: *const abi.Ablation, slots: c_int) !?ArmedAblation {
@@ -153,44 +175,79 @@ fn armAblation(g: *Graph, ab: *const abi.Ablation, slots: c_int) !?ArmedAblation
     const dsh = ops.shape(dirs);
     if (dsh.len != 2 or dsh[0] != slots) return error.AblationShape;
     const hidden = dsh[1];
-    const r = try g.reshape(try g.astype(dirs, .float32), &.{ slots, 1, hidden });
-    const s = try g.fromSlice(f32, strengths, &.{ slots, 1, 1 });
-    var out: ArmedAblation = .{ .r = r, .s = s };
+    const r_2d = if (ops.dtype(dirs) == .float32) dirs else try g.astype(dirs, .float32);
+    const ms = ab.marginsSlice();
+    const shs = ab.sharpsSlice();
+    var gate_2d: ?Array = null;
     if (ab.hasGates()) {
         const ga: Array = .{ .ctx = ab.gates.ctx };
         const gsh = ops.shape(ga);
         if (gsh.len != 2 or gsh[0] != slots or gsh[1] != hidden) return error.AblationShape;
-        out.gate = try g.reshape(try g.astype(ga, .float32), &.{ slots, 1, hidden });
-        const ms = ab.marginsSlice();
-        const shs = ab.sharpsSlice();
-        out.margin = if (ms.len == strengths.len) try g.fromSlice(f32, ms, &.{ slots, 1, 1 }) else try g.scalar(0.0, .float32);
-        out.sharp = if (shs.len == strengths.len) try g.fromSlice(f32, shs, &.{ slots, 1, 1 }) else try g.scalar(16.0, .float32);
+        gate_2d = if (ops.dtype(ga) == .float32) ga else try g.astype(ga, .float32);
     }
+    var inject_2d: ?Array = null;
     if (ab.hasInjects()) {
         const ia: Array = .{ .ctx = ab.injects.ctx };
         const ish = ops.shape(ia);
         if (ish.len != 2 or ish[0] != slots or ish[1] != hidden) return error.AblationShape;
-        out.inject = try g.reshape(try g.astype(ia, .float32), &.{ slots, 1, hidden });
+        inject_2d = if (ops.dtype(ia) == .float32) ia else try g.astype(ia, .float32);
     }
-    out.target_layer = ab.targetLayer();
-    return out;
+    const params = if (slots == 1) blk: {
+        const m0: f32 = if (ms.len == 1) ms[0] else 0.0;
+        const sh0: f32 = if (shs.len == 1) shs[0] else 16.0;
+        break :blk try ablate_proj.cachedParams1(strengths[0], m0, sh0);
+    } else blk: {
+        const n: usize = @intCast(slots);
+        var stack_buf: [192]f32 = undefined;
+        const pbuf = if (n * 3 <= stack_buf.len) stack_buf[0 .. n * 3] else try std.heap.c_allocator.alloc(f32, n * 3);
+        defer if (n * 3 > stack_buf.len) std.heap.c_allocator.free(pbuf);
+        for (0..n) |k| {
+            pbuf[k * 3 + 0] = strengths[k];
+            pbuf[k * 3 + 1] = if (ms.len == n) ms[k] else 0.0;
+            pbuf[k * 3 + 2] = if (shs.len == n) shs[k] else 16.0;
+        }
+        break :blk try g.fromSlice(f32, pbuf, &.{ slots, 3 });
+    };
+    return .{
+        .r_2d = r_2d,
+        .params = params,
+        .gate_2d = gate_2d,
+        .inject_2d = inject_2d,
+        .strengths = strengths,
+        .margins = ms,
+        .sharps = shs,
+        .slots = slots,
+        .hidden = hidden,
+        .target_layer = ab.targetLayer(),
+    };
 }
 
 /// Projects out `eff_s * (x · r) * r` (and optionally adds `eff_s * inject`) in f32, returning `x`'s dtype.
-/// Static mode: `eff_s = s`. Adaptive mode: `eff_s = s * sigmoid(sharp * (x · gate - margin))`.
+/// Uses the single-dispatch fused Metal kernel on GPU; falls back to composed MLX ops on CPU or unsupported widths.
 fn applyAblation(g: *Graph, x: Array, ab: ArmedAblation) !Array {
+    if (try ablate_proj.ablateProj(x, ab.spec(), g.s)) |y| return g.adopt(y);
+    var t = g.scope();
+    defer t.deinit();
     const orig_dt = ops.dtype(x);
-    const xf = if (orig_dt == .float32) x else try g.astype(x, .float32);
-    const eff_s = if (ab.gate) |gate| blk: {
-        const gdot = try g.sum(try g.mul(xf, gate), -1, true);
-        const shifted = try g.sub(gdot, ab.margin);
-        const scaled = try g.mul(shifted, ab.sharp);
-        break :blk try g.mul(ab.s, try g.sigmoid(scaled));
-    } else ab.s;
-    const proj = try g.sum(try g.mul(xf, ab.r), -1, true);
-    var y = try g.sub(xf, try g.mul(try g.mul(eff_s, proj), ab.r));
-    if (ab.inject) |inj| y = try g.add(y, try g.mul(eff_s, inj));
-    return if (orig_dt == .float32) y else g.astype(y, orig_dt);
+    const xf = if (orig_dt == .float32) x else try t.astype(x, .float32);
+    const r = try t.reshape(ab.r_2d, &.{ ab.slots, 1, ab.hidden });
+    const s = try t.fromSlice(f32, ab.strengths, &.{ ab.slots, 1, 1 });
+    const eff_s = if (ab.gate_2d) |gate_2d| blk: {
+        const gate = try t.reshape(gate_2d, &.{ ab.slots, 1, ab.hidden });
+        const margin = if (ab.margins.len == ab.strengths.len) try t.fromSlice(f32, ab.margins, &.{ ab.slots, 1, 1 }) else try t.scalar(0.0, .float32);
+        const sharp = if (ab.sharps.len == ab.strengths.len) try t.fromSlice(f32, ab.sharps, &.{ ab.slots, 1, 1 }) else try t.scalar(16.0, .float32);
+        const gdot = try t.sum(try t.mul(xf, gate), -1, true);
+        const shifted = try t.sub(gdot, margin);
+        const scaled = try t.mul(shifted, sharp);
+        break :blk try t.mul(s, try t.sigmoid(scaled));
+    } else s;
+    const proj = try t.sum(try t.mul(xf, r), -1, true);
+    var y = try t.sub(xf, try t.mul(try t.mul(eff_s, proj), r));
+    if (ab.inject_2d) |inj_2d| {
+        const inj = try t.reshape(inj_2d, &.{ ab.slots, 1, ab.hidden });
+        y = try t.add(y, try t.mul(eff_s, inj));
+    }
+    return g.keep(if (orig_dt == .float32) y else try t.astype(y, orig_dt));
 }
 
 test "adaptive ablation: static removes direction; gated leaves off-target untouched and erases+injects on-target" {

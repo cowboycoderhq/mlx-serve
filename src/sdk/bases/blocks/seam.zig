@@ -6,6 +6,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
 const add_norm = @import("../../blocks/norms/add_norm.zig");
+const ablate_proj = @import("../../blocks/norms/ablate_proj.zig");
 const residual_norm = @import("../../blocks/norms/residual_norm.zig");
 
 const Array = ops.Array;
@@ -62,6 +63,27 @@ pub const ResidualTail = struct {
         }
         return .{ .h = try c.g.add(h, try preNormed(c, delta, pre)) };
     }
+
+    pub fn midAblated(c: *Ctx, h: Array, delta: Array, comptime Norm: type, nw: *const Norm.Weights, spec: ablate_proj.Spec) !?Mid {
+        const w = rawWeight(Norm, nw) orelse return null;
+        if (w.ctx == null) return null;
+        const sh = ops.shape(h);
+        if (sh.len != 3 or sh[0] * sh[1] > residual_norm.add_norm_max_rows) return null;
+        const r = (try ablate_proj.addNormAblate(h, delta, w, c.shared.eps_arr, spec, false, c.stream())) orelse return null;
+        const t = try take2(c.g, r.h, r.normed);
+        return .{ .h = t[0], .normed = t[1] };
+    }
+
+    pub fn endAblated(c: *Ctx, h: Array, delta: Array, comptime Norm: type, next: ?*const Norm.Weights, spec: ablate_proj.Spec, ablate_sum: bool) !?End {
+        const nw = next orelse return null;
+        const w = rawWeight(Norm, nw) orelse return null;
+        if (w.ctx == null) return null;
+        const sh = ops.shape(h);
+        if (sh.len != 3 or sh[0] * sh[1] > residual_norm.add_norm_max_rows) return null;
+        const r = (try ablate_proj.addNormAblate(h, delta, w, c.shared.eps_arr, spec, ablate_sum, c.stream())) orelse return null;
+        const t = try take2(c.g, r.h, r.normed);
+        return .{ .h = t[0], .normed = t[1] };
+    }
 };
 
 /// `add_norm.addNorm` at widths up to `add_norm_max_rows`: the layered decoder's (Qwen 3.5) and Nemotron-H's seams.
@@ -103,5 +125,26 @@ pub const AddNorm = struct {
             return .{ .h = t[0], .normed = t[1] };
         }
         return .{ .h = try c.g.add(h, delta) };
+    }
+
+    pub fn midAblated(c: *Ctx, h: Array, delta: Array, comptime Norm: type, nw: *const Norm.Weights, spec: ablate_proj.Spec) !?Mid {
+        const w = rawWeight(Norm, nw) orelse return null;
+        if (w.ctx == null) return null;
+        const sh = ops.shape(h);
+        if (sh.len != 3 or sh[0] * sh[1] > residual_norm.add_norm_max_rows) return null;
+        const r = (try ablate_proj.addNormAblate(h, delta, w, c.shared.eps_arr, spec, false, c.stream())) orelse return null;
+        const t = try take2(c.g, r.h, r.normed);
+        return .{ .h = t[0], .normed = t[1] };
+    }
+
+    pub fn endAblated(c: *Ctx, h: Array, delta: Array, comptime Norm: type, next: ?*const Norm.Weights, spec: ablate_proj.Spec, ablate_sum: bool) !?End {
+        const nw = next orelse return null;
+        const w = rawWeight(Norm, nw) orelse return null;
+        if (w.ctx == null) return null;
+        const sh = ops.shape(h);
+        if (sh.len != 3 or sh[0] * sh[1] > residual_norm.add_norm_max_rows) return null;
+        const r = (try ablate_proj.addNormAblate(h, delta, w, c.shared.eps_arr, spec, ablate_sum, c.stream())) orelse return null;
+        const t = try take2(c.g, r.h, r.normed);
+        return .{ .h = t[0], .normed = t[1] };
     }
 };

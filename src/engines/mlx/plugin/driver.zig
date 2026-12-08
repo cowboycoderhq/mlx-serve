@@ -76,6 +76,8 @@ pub const Bound = struct {
     kinds: [128]abi.LayerKind = @splat(.full),
     /// Pipeline-parallel rank 0's handle on its workers (`ModelTable.dist`); null when standalone or on a worker.
     dist_peer: ?*distributed.Peer = null,
+    /// Resident GPU ablation arrays keyed by `(ab.key, hidden, pointers)` for single-slot decode (zero per-token upload).
+    ablation_cache: AblationCache = .{},
 
     /// A layer holding recurrent state a batched tick merges.
     pub fn recurrentAt(b: *const Bound, layer: usize) bool {
@@ -1289,6 +1291,7 @@ fn adoptRotations(xfm: *Transformer, table: *const abi.ModelTable, m: *anyopaque
 
 pub fn unbind(b: *Bound, a: std.mem.Allocator) void {
     b.table.unload(b.model);
+    b.ablation_cache.deinit();
     for (&b.seqs) |*q| q.tokens.deinit(std.heap.c_allocator);
     a.destroy(b);
 }
@@ -1365,23 +1368,166 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
     }
 }
 
+const AblationCacheKey = struct {
+    key: u64 = 0,
+    hidden: usize = 0,
+    dir_ptr: usize = 0,
+    gate_ptr: usize = 0,
+    inj_ptr: usize = 0,
+    has_gate: bool = false,
+    has_inj: bool = false,
+};
+
+const AblationCacheEntry = struct {
+    valid: bool = false,
+    k: AblationCacheKey = .{},
+    dirs: abi.Array = .{},
+    gates: abi.Array = .{},
+    injects: abi.Array = .{},
+
+    fn free(self: *AblationCacheEntry) void {
+        if (self.dirs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.dirs.ctx });
+        if (self.gates.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.gates.ctx });
+        if (self.injects.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.injects.ctx });
+        self.* = .{};
+    }
+};
+
+/// Small 4-entry GPU buffer cache on `Bound` so repeated single-slot decode/verify steps
+/// reuse resident `[1, hidden]` f32 ablation arrays with zero CPU alloc or host->device copy.
+const AblationCache = struct {
+    entries: [4]AblationCacheEntry = @splat(.{}),
+    next: usize = 0,
+
+    fn deinit(self: *AblationCache) void {
+        for (&self.entries) |*e| e.free();
+        self.next = 0;
+    }
+
+    fn find(self: *const AblationCache, key: AblationCacheKey) ?*const AblationCacheEntry {
+        for (&self.entries) |*e| {
+            if (e.valid and std.meta.eql(e.k, key)) return e;
+        }
+        return null;
+    }
+
+    fn insert(self: *AblationCache, key: AblationCacheKey, dirs: abi.Array, gates: abi.Array, injects: abi.Array) *const AblationCacheEntry {
+        const slot = self.next % self.entries.len;
+        self.next +%= 1;
+        self.entries[slot].free();
+        self.entries[slot] = .{ .valid = true, .k = key, .dirs = dirs, .gates = gates, .injects = injects };
+        return &self.entries[slot];
+    }
+};
+
 /// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength and key per slot; a
 /// slot without one gets a zero row at strength 0.
 const Ablated = struct {
     abl: abi.Ablation = .{},
+    owns_arrays: bool = false,
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
     margins: [MAX_BATCH_ROWS]f32 = undefined,
     sharps: [MAX_BATCH_ROWS]f32 = undefined,
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
-    fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
+    fn init(self: *Ablated, cache: *AblationCache, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
         const first = for (ctxs) |c| {
             if (c.ablation) |a| break a;
         } else return null;
         const n = ctxs.len;
         const hidden = first.direction.len;
         if (n > MAX_BATCH_ROWS or hidden == 0) return error.PluginForwardUnsupported;
+
+        // Fast path: single-slot forward (decode, verify, prefill) — zero CPU alloc/memcpy,
+        // and zero GPU upload when cached on `Bound` under `a.key != 0`.
+        if (n == 1) {
+            const a = first;
+            if (a.gate) |gv| if (gv.len != hidden) return error.PluginForwardUnsupported;
+            if (a.inject) |iv| if (iv.len != hidden) return error.PluginForwardUnsupported;
+            self.strengths[0] = a.strength;
+            self.keys[0] = a.key;
+            self.margins[0] = a.margin;
+            self.sharps[0] = a.sharp;
+            const has_gate = a.gate != null;
+            if (a.key != 0) {
+                const ck: AblationCacheKey = .{
+                    .key = a.key,
+                    .hidden = hidden,
+                    .dir_ptr = @intFromPtr(a.direction.ptr),
+                    .gate_ptr = if (a.gate) |gv| @intFromPtr(gv.ptr) else 0,
+                    .inj_ptr = if (a.inject) |iv| @intFromPtr(iv.ptr) else 0,
+                    .has_gate = has_gate,
+                    .has_inj = a.inject != null,
+                };
+                const entry = cache.find(ck) orelse blk: {
+                    const shape = [_]c_int{ 1, @intCast(hidden) };
+                    const dirs = mlx.mlx_array_new_data(a.direction.ptr, &shape, 2, .float32);
+                    if (dirs.ctx == null) return error.OutOfMemory;
+                    errdefer _ = mlx.mlx_array_free(dirs);
+                    var gates_arr: abi.Array = .{};
+                    if (a.gate) |gv| {
+                        const ga = mlx.mlx_array_new_data(gv.ptr, &shape, 2, .float32);
+                        if (ga.ctx == null) return error.OutOfMemory;
+                        gates_arr = .{ .ctx = ga.ctx };
+                    }
+                    errdefer if (gates_arr.ctx != null) {
+                        _ = mlx.mlx_array_free(.{ .ctx = gates_arr.ctx });
+                    };
+                    var inj_arr: abi.Array = .{};
+                    if (a.inject) |iv| {
+                        const ia = mlx.mlx_array_new_data(iv.ptr, &shape, 2, .float32);
+                        if (ia.ctx == null) return error.OutOfMemory;
+                        inj_arr = .{ .ctx = ia.ctx };
+                    }
+                    break :blk cache.insert(ck, .{ .ctx = dirs.ctx }, gates_arr, inj_arr);
+                };
+                self.owns_arrays = false;
+                self.abl = .{
+                    .directions = entry.dirs,
+                    .strengths = .of(self.strengths[0..1]),
+                    .keys = .of(self.keys[0..1]),
+                    .gates = entry.gates,
+                    .injects = entry.injects,
+                    .margins = if (has_gate) .of(self.margins[0..1]) else .{},
+                    .sharps = if (has_gate) .of(self.sharps[0..1]) else .{},
+                    .target_layer = a.target_layer,
+                };
+                return &self.abl;
+            }
+            const shape = [_]c_int{ 1, @intCast(hidden) };
+            const dirs = mlx.mlx_array_new_data(a.direction.ptr, &shape, 2, .float32);
+            if (dirs.ctx == null) return error.OutOfMemory;
+            errdefer _ = mlx.mlx_array_free(dirs);
+            var gates_arr: abi.Array = .{};
+            if (a.gate) |gv| {
+                const ga = mlx.mlx_array_new_data(gv.ptr, &shape, 2, .float32);
+                if (ga.ctx == null) return error.OutOfMemory;
+                gates_arr = .{ .ctx = ga.ctx };
+            }
+            errdefer if (gates_arr.ctx != null) {
+                _ = mlx.mlx_array_free(.{ .ctx = gates_arr.ctx });
+            };
+            var inj_arr: abi.Array = .{};
+            if (a.inject) |iv| {
+                const ia = mlx.mlx_array_new_data(iv.ptr, &shape, 2, .float32);
+                if (ia.ctx == null) return error.OutOfMemory;
+                inj_arr = .{ .ctx = ia.ctx };
+            }
+            self.owns_arrays = true;
+            self.abl = .{
+                .directions = .{ .ctx = dirs.ctx },
+                .strengths = .of(self.strengths[0..1]),
+                .keys = .of(self.keys[0..1]),
+                .gates = gates_arr,
+                .injects = inj_arr,
+                .margins = if (has_gate) .of(self.margins[0..1]) else .{},
+                .sharps = if (has_gate) .of(self.sharps[0..1]) else .{},
+                .target_layer = a.target_layer,
+            };
+            return &self.abl;
+        }
+
         var any_gate = false;
         var any_inject = false;
         for (ctxs) |c| if (c.ablation) |a| {
@@ -1452,6 +1598,7 @@ const Ablated = struct {
             if (ia.ctx == null) return error.OutOfMemory;
             inj_arr = .{ .ctx = ia.ctx };
         }
+        self.owns_arrays = true;
         self.abl = .{
             .directions = .{ .ctx = dirs.ctx },
             .strengths = .of(self.strengths[0..n]),
@@ -1466,6 +1613,7 @@ const Ablated = struct {
     }
 
     fn deinit(self: *Ablated) void {
+        if (!self.owns_arrays) return;
         if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
         if (self.abl.gates.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.gates.ctx });
         if (self.abl.injects.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.injects.ctx });
@@ -1642,7 +1790,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     const offload: ?abi.Offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     var ablated: Ablated = .{};
     defer ablated.deinit();
-    const ablation = try ablated.init(&.{ctx});
+    const ablation = try ablated.init(&b.ablation_cache, &.{ctx});
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
     const drop_logits = head and ctx.no_logits and module and !capture and !ctx.spec_verify and !want_hidden;
     const f: abi.Forward = .{
@@ -1814,7 +1962,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .cache_ops = &cache_ops.ops,
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
-        .ablation = try ablated.init(&.{ctx}),
+        .ablation = try ablated.init(&b.ablation_cache, &.{ctx}),
         .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
@@ -1944,7 +2092,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .cache_ops = &cache_ops.ops,
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
-        .ablation = try ablated.init(&.{ctx}),
+        .ablation = try ablated.init(&b.ablation_cache, &.{ctx}),
         .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
@@ -2039,7 +2187,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .cache_ops = &cache_ops.ops,
             .accept_cap = ask.cap,
             .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
-            .ablation = if (n == 1) try ablated.init(&.{ctx}) else null,
+            .ablation = if (n == 1) try ablated.init(&b.ablation_cache, &.{ctx}) else null,
             .stop_ids = .of(ask.stops),
             .draft_ids = .of(ask.copy),
             .draft_temperature = if (ask.law) |l| l.temperature else 0,
@@ -2379,7 +2527,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .defer_host = settle.defersHost(xfm),
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
-        .ablation = try ablated.init(ctxs),
+        .ablation = try ablated.init(&b.ablation_cache, ctxs),
         .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
@@ -2451,7 +2599,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .defer_host = settle.defersHost(xfm),
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
-        .ablation = try ablated.init(ctxs),
+        .ablation = try ablated.init(&b.ablation_cache, ctxs),
         .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
