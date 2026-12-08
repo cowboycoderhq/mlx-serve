@@ -93,6 +93,7 @@ pub const Api = struct {
     ablation_feedback_loaded: *const fn (*LoadedModel, *const AblationFeedbackReq, *AblationExtractOut) Err,
     ablation_feedback_offline: *const fn (*const AblationFeedbackReq, *AblationExtractOut) Err,
     ablation_route_loaded: *const fn (*LoadedModel, *const AblationRouteReq, *AblationRouteOut) Err,
+    ablation_memory_loaded: *const fn (*LoadedModel, *const AblationMemoryReq, *AblationMemoryOut) Err,
 };
 
 /// The offline single-prompt run's inputs.
@@ -245,15 +246,36 @@ pub const AblationRouteReq = struct {
     allocator: std.mem.Allocator,
     user_prompt: []const u8,
     rules: []const []const u8,
+    memories: []const []const u8 = &.{},
     router_model_dir: ?[]const u8 = null,
 };
 
-pub const AblationRouteKind = enum(u8) { none, feedback_vague, feedback_specific, match_rules };
+pub const AblationRouteKind = enum(u8) { none, feedback_vague, feedback_specific, memory_save, match_rules };
 
 pub const AblationRouteOut = struct {
     kind: AblationRouteKind = .none,
-    /// Bitmask of matched 0-based rule indices (up to 32 rules).
+    /// Bitmask of matched 0-based behavioral rule indices (up to 32 rules).
     matched_mask: u32 = 0,
+    /// Bitmask of matched 0-based factual memory indices (up to 32 memories).
+    memory_mask: u32 = 0,
+};
+
+pub const AblationMemoryAction = enum(u8) { none, add, replace, forget };
+
+pub const AblationMemoryReq = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    user_prompt: []const u8,
+    memories: []const []const u8,
+};
+
+pub const AblationMemoryOut = struct {
+    action: AblationMemoryAction = .none,
+    /// 0-based index into `memories` when `action` is `.replace` or `.forget`.
+    target_index: u32 = 0,
+    /// Owned by `req.allocator` (caller frees when non-empty).
+    fact: []u8 = &.{},
+    topics: []u8 = &.{},
 };
 
 pub const AblationExtractOut = struct {

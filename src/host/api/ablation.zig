@@ -897,6 +897,18 @@ const RouteJob = struct {
     }
 };
 
+const MemoryJob = struct {
+    lm: *LoadedModel,
+    req: *const mlx_engine.AblationMemoryReq,
+    out: *mlx_engine.AblationMemoryOut,
+    err_name: ?[]const u8 = null,
+
+    fn run(ctx_ptr: *anyopaque) void {
+        const self: *MemoryJob = @ptrCast(@alignCast(ctx_ptr));
+        self.err_name = mlx_engine.api().ablation_memory_loaded(self.lm, self.req, self.out);
+    }
+};
+
 fn stripSystemReminder(text: []const u8) []const u8 {
     var s = std.mem.trim(u8, text, " \t\r\n");
     while (std.mem.startsWith(u8, s, "<system-reminder>")) {
@@ -907,31 +919,115 @@ fn stripSystemReminder(text: []const u8) []const u8 {
     return s;
 }
 
-fn loadLiveRules(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, out_rules: *std.ArrayList([]const u8)) ?[]u8 {
-    const path = std.fs.path.join(allocator, &.{ live_dir, "rules.txt" }) catch return null;
+fn loadLiveLines(allocator: std.mem.Allocator, io: std.Io, live_dir: []const u8, filename: []const u8, out_lines: *std.ArrayList([]const u8)) ?[]u8 {
+    const path = std.fs.path.join(allocator, &.{ live_dir, filename }) catch return null;
     defer allocator.free(path);
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return null;
     var it = std.mem.splitScalar(u8, raw, '\n');
     while (it.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
         if (t.len == 0) continue;
-        if (t.len > 0) out_rules.append(allocator, t) catch {};
+        out_lines.append(allocator, t) catch {};
     }
     return raw;
 }
 
-fn formatMatchedRules(allocator: std.mem.Allocator, rules: []const []const u8, mask: u32) ?[]u8 {
-    if (mask == 0) return null;
+fn writeLiveMemories(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    live_dir: []const u8,
+    existing: []const []const u8,
+    act: mlx_engine.AblationMemoryAction,
+    target_idx: usize,
+    fact_raw: []const u8,
+    topics_raw: []const u8,
+) void {
+    if (act == .none) return;
+    std.Io.Dir.cwd().createDirPath(io, live_dir) catch {};
+    const path = std.fs.path.join(allocator, &.{ live_dir, "memories.txt" }) catch return;
+    defer allocator.free(path);
+
+    const fact = if (act != .forget) (sanitizeSingleLine(allocator, fact_raw) orelse return) else null;
+    defer if (fact) |f| allocator.free(f);
+    const topics = if (act != .forget) sanitizeSingleLine(allocator, topics_raw) else null;
+    defer if (topics) |t| allocator.free(t);
+    const new_entry = if (fact) |f|
+        (std.fmt.allocPrint(allocator, "{s}\t{s}", .{ topics orelse "", f }) catch return)
+    else
+        null;
+    defer if (new_entry) |e| allocator.free(e);
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(allocator);
+    var replaced = false;
+    for (existing, 0..) |line, idx| {
+        if (act == .forget and idx == target_idx) continue;
+        if (act == .replace and idx == target_idx) {
+            if (new_entry) |e| {
+                lines.append(allocator, e) catch return;
+                replaced = true;
+            }
+            continue;
+        }
+        if (fact) |f| {
+            const ef = if (std.mem.indexOfScalar(u8, line, '\t')) |tab| line[tab + 1 ..] else line;
+            if (std.ascii.eqlIgnoreCase(ef, f)) continue;
+        }
+        lines.append(allocator, line) catch return;
+    }
+    if (act == .add or (act == .replace and !replaced)) {
+        if (new_entry) |e| lines.append(allocator, e) catch return;
+    }
+    const start: usize = if (lines.items.len > MAX_LIVE_RULES) lines.items.len - MAX_LIVE_RULES else 0;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    for (lines.items[start..]) |l| {
+        out.appendSlice(allocator, l) catch return;
+        out.append(allocator, '\n') catch return;
+    }
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items }) catch {};
+}
+
+fn formatMatchedDirectives(
+    allocator: std.mem.Allocator,
+    rules: []const []const u8,
+    rule_mask: u32,
+    memories: []const []const u8,
+    mem_mask: u32,
+) ?[]u8 {
+    if (rule_mask == 0 and mem_mask == 0) return null;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    out.appendSlice(allocator, "[Mandatory user preference for this request — follow strictly:]") catch return null;
     var any = false;
-    for (rules, 0..) |r, idx| {
-        if (idx < 32 and (mask & (@as(u32, 1) << @intCast(idx))) != 0) {
-            const rule_text = if (std.mem.indexOfScalar(u8, r, '\t')) |tab| r[tab + 1 ..] else r;
-            out.appendSlice(allocator, "\n- ") catch return null;
-            out.appendSlice(allocator, rule_text) catch return null;
-            any = true;
+    if (rule_mask != 0) {
+        var any_r = false;
+        for (rules, 0..) |r, idx| {
+            if (idx < 32 and (rule_mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+                if (!any_r) {
+                    out.appendSlice(allocator, "[Mandatory user preference for this request — follow strictly:]") catch return null;
+                    any_r = true;
+                }
+                const rule_text = if (std.mem.indexOfScalar(u8, r, '\t')) |tab| r[tab + 1 ..] else r;
+                out.appendSlice(allocator, "\n- ") catch return null;
+                out.appendSlice(allocator, rule_text) catch return null;
+                any = true;
+            }
+        }
+    }
+    if (mem_mask != 0) {
+        var any_m = false;
+        for (memories, 0..) |m, idx| {
+            if (idx < 32 and (mem_mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+                if (!any_m) {
+                    if (any) out.appendSlice(allocator, "\n\n") catch return null;
+                    out.appendSlice(allocator, "[Saved user memory — treat as up-to-date ground truth for this user:]") catch return null;
+                    any_m = true;
+                }
+                const mem_text = if (std.mem.indexOfScalar(u8, m, '\t')) |tab| m[tab + 1 ..] else m;
+                out.appendSlice(allocator, "\n- ") catch return null;
+                out.appendSlice(allocator, mem_text) catch return null;
+                any = true;
+            }
         }
     }
     if (!any) {
@@ -951,6 +1047,9 @@ fn looksLikeMetaFeedback(text: []const u8) bool {
         "when ", "whenever ", "always ", "never ", "prefer ", "don't ", "do not ",
         "stop ", "cut the ", "skip the ", "no markdown", "like i'm", "use active",
         "return raw", "put a ", "show unified", "from now on", "in future",
+        "remember ", "keep in mind", "note that ", "update that", "update my ",
+        "actually i ", "actually my ", "actually we ", "i moved to", "changed to ",
+        "forget that", "forget my ", "no longer ",
     };
     for (cues) |c| {
         if (text.len >= c.len) {
@@ -1021,18 +1120,27 @@ pub fn maybeLiveFeedback(
 
     var rules: std.ArrayList([]const u8) = .empty;
     defer rules.deinit(allocator);
-    const rules_raw = loadLiveRules(allocator, stream.io, live_dir, &rules);
+    const rules_raw = loadLiveLines(allocator, stream.io, live_dir, "rules.txt", &rules);
     defer if (rules_raw) |b| allocator.free(b);
 
-    // Stage 1 (< 0.05 ms CPU fast-path): unmistakable high-confidence on-target hits skip the GPU router.
-    var route_out: mlx_engine.AblationRouteOut = tryFastRouteOnTarget(rules.items, user_text) orelse .{};
-    // Stage 2 (cached-prefix semantic router on GPU): handles implicit prompts, feedback, and off-target isolation.
+    var memories: std.ArrayList([]const u8) = .empty;
+    defer memories.deinit(allocator);
+    const memories_raw = loadLiveLines(allocator, stream.io, live_dir, "memories.txt", &memories);
+    defer if (memories_raw) |b| allocator.free(b);
+
+    // Stage 1 (< 0.05 ms CPU fast-path): only short-circuit when no saved memories could also be relevant.
+    var route_out: mlx_engine.AblationRouteOut = if (memories.items.len == 0)
+        (tryFastRouteOnTarget(rules.items, user_text) orelse .{})
+    else
+        .{};
+    // Stage 2 (embedding router + cached-prefix 27B semantic router): handles rules, memories, feedback, and off-target isolation.
     if (route_out.kind == .none and user_text.len <= MAX_FEEDBACK_BYTES * 2) {
         const rreq: mlx_engine.AblationRouteReq = .{
             .io = stream.io,
             .allocator = allocator,
             .user_prompt = user_text,
             .rules = rules.items,
+            .memories = memories.items,
             .router_model_dir = set.router_model_dir,
         };
         var rjob: RouteJob = .{ .lm = lm, .req = &rreq, .out = &route_out };
@@ -1054,6 +1162,46 @@ pub fn maybeLiveFeedback(
             extract_text = user_text;
         },
         .feedback_vague => return .ask_clarification,
+        .memory_save => if (user_text.len <= MAX_FEEDBACK_BYTES * 2) {
+            const mreq: mlx_engine.AblationMemoryReq = .{
+                .io = stream.io,
+                .allocator = allocator,
+                .user_prompt = user_text,
+                .memories = memories.items,
+            };
+            var mout: mlx_engine.AblationMemoryOut = .{};
+            var mjob: MemoryJob = .{ .lm = lm, .req = &mreq, .out = &mout };
+            var mgen: GenRequest = .{
+                .ctx = &mjob,
+                .run = MemoryJob.run,
+                .model = lm,
+                .peak_bytes = (lm.bytes_on_disk orelse 0) + (256 << 20),
+            };
+            sch.runGeneration(&mgen) catch |e| {
+                log.warn("[ablation] live memory job failed: {s}\n", .{@errorName(e)});
+                return .none;
+            };
+            defer {
+                if (mout.fact.len > 0) allocator.free(mout.fact);
+                if (mout.topics.len > 0) allocator.free(mout.topics);
+            }
+            if (mjob.err_name) |en| {
+                log.warn("[ablation] live memory extract failed: {s}\n", .{en});
+                return .none;
+            }
+            if (mout.action != .none) {
+                writeLiveMemories(allocator, stream.io, live_dir, memories.items, mout.action, mout.target_index, mout.fact, mout.topics);
+                log.info("[ablation] live memory {s} (idx={d}): {s}\n", .{ @tagName(mout.action), mout.target_index, mout.fact });
+                const note = switch (mout.action) {
+                    .add => std.fmt.allocPrint(allocator, "[System note: You have saved this user memory for future chats: \"{s}\". Acknowledge briefly.]", .{mout.fact}) catch null,
+                    .replace => std.fmt.allocPrint(allocator, "[System note: You have updated the outdated user memory to: \"{s}\". Acknowledge the update briefly.]", .{mout.fact}) catch null,
+                    .forget => std.fmt.allocPrint(allocator, "[System note: You have removed the outdated user memory as requested. Acknowledge briefly.]", .{}) catch null,
+                    .none => null,
+                };
+                if (note) |n| return .{ .apply_rules = n };
+            }
+            return .none;
+        },
         .match_rules, .none => {
             // Also support 2-turn clarification follow-up.
             if (messages.len >= 3 and route_out.kind == .none) {
@@ -1112,15 +1260,21 @@ pub fn maybeLiveFeedback(
         return .none;
     }
 
-    if (route_out.kind == .match_rules and route_out.matched_mask != 0) {
-        const prof = set.find("live") orelse return .none;
-        if (prof.refused != null or prof.direction.len != cfg.hidden_size) return .none;
-        const sha = modelDigest(stream.io, lm) orelse return .none;
-        if (!std.mem.eql(u8, &sha, &prof.config_sha256)) return .none;
-        if (formatMatchedRules(allocator, rules.items, route_out.matched_mask)) |dir_str| {
-            const sel: Selected = .{ .profile = prof, .strength = 1.0 };
-            stream.ablation = sel.request();
-            stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
+    if (route_out.kind == .match_rules and (route_out.matched_mask != 0 or route_out.memory_mask != 0)) {
+        if (route_out.matched_mask != 0) {
+            if (set.find("live")) |prof| {
+                if (prof.refused == null and prof.direction.len == cfg.hidden_size) {
+                    if (modelDigest(stream.io, lm)) |sha| {
+                        if (std.mem.eql(u8, &sha, &prof.config_sha256)) {
+                            const sel: Selected = .{ .profile = prof, .strength = 1.0 };
+                            stream.ablation = sel.request();
+                            stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
+                        }
+                    }
+                }
+            }
+        }
+        if (formatMatchedDirectives(allocator, rules.items, route_out.matched_mask, memories.items, route_out.memory_mask)) |dir_str| {
             return .{ .apply_rules = dir_str };
         }
     }

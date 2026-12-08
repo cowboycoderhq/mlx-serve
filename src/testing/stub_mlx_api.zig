@@ -299,6 +299,11 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .ablation_memory_loaded = struct {
+        fn call(_: *LoadedModel, _: *const host_mlx.AblationMemoryReq, _: *host_mlx.AblationMemoryOut) host_mlx.Err {
+            unreached();
+        }
+    }.call,
 };
 
 pub fn ptr() *const anyopaque {

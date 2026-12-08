@@ -72,6 +72,11 @@ pub fn routeLoadedAbi(lm: *LoadedModel, req: *const host.AblationRouteReq, out: 
     return null;
 }
 
+pub fn memoryLoadedAbi(lm: *LoadedModel, req: *const host.AblationMemoryReq, out: *host.AblationMemoryOut) ?[]const u8 {
+    runMemoryLoaded(lm, req, out) catch |e| return @errorName(e);
+    return null;
+}
+
 const RoutePrefixCache = struct {
     xfm: ?*Transformer = null,
     rules_hash: u64 = 0,
@@ -117,6 +122,9 @@ const FEEDBACK_EMBED_PROTOS = [_][]const u8{
     "title: feedback | text: Prefer one programming language or format over another for all future snippets and examples.",
     "title: feedback | text: Don't apologize when I correct a mistake; explain concepts like I'm 12 years old.",
     "title: feedback | text: Return raw JSON only, show unified diffs, use active voice, put a one-line takeaway at the bottom.",
+    "title: memory | text: Remember that my dog's name is Max, I live in Austin, or our production server runs on port 8443.",
+    "title: memory | text: Update my saved fact: I moved to a new city, the server port changed, or the deadline moved.",
+    "title: memory | text: Forget my old address or remove that outdated saved item from memory.",
 };
 
 const CachedRouterModel = struct {
@@ -129,10 +137,11 @@ const CachedRouterModel = struct {
     is_embed: bool = false,
     loaded: bool = false,
     failed: bool = false,
-    // Cached L2-normalized embeddings for feedback prototypes and current rules_hash.
+    // Cached L2-normalized embeddings for feedback/memory prototypes and current (rules, memories) hash.
     fb_embs: [][]f32 = &.{},
     rules_hash: u64 = 0,
     rule_embs: [][]f32 = &.{},
+    mem_embs: [][]f32 = &.{},
 
     fn freeEmbs(ca: Allocator, rows: [][]f32) void {
         for (rows) |r| ca.free(r);
@@ -141,7 +150,9 @@ const CachedRouterModel = struct {
 
     fn clearRuleEmbs(self: *CachedRouterModel) void {
         freeEmbs(std.heap.c_allocator, self.rule_embs);
+        freeEmbs(std.heap.c_allocator, self.mem_embs);
         self.rule_embs = &.{};
+        self.mem_embs = &.{};
         self.rules_hash = 0;
     }
 
@@ -282,6 +293,9 @@ fn looksLikeFeedbackCue(text: []const u8) bool {
         "when ", "whenever ", "always ", "never ", "prefer ", "don't ", "do not ",
         "stop ", "cut the ", "skip the ", "no markdown", "like i'm", "use active",
         "return raw", "put a ", "show unified", "from now on", "in future",
+        "remember ", "keep in mind", "note that ", "update that", "update my ",
+        "actually i ", "actually my ", "actually we ", "i moved to", "changed to ",
+        "forget that", "forget my ", "no longer ",
     };
     for (cues) |c| {
         if (containsAsciiIgnoreCase(text, c)) return true;
@@ -297,27 +311,40 @@ fn tryRouteByEmbedding(
     gpa: Allocator,
     rm: *CachedRouterModel,
     rules: []const []const u8,
-    rules_h: u64,
+    memories: []const []const u8,
+    state_h: u64,
     user_prompt: []const u8,
 ) ?host.AblationRouteOut {
-    if (!rm.is_embed or rules.len == 0 or rm.fb_embs.len == 0) return null;
-    // 0. Fast meta-feedback guard (< 0.002 ms): never short-circuit standing-preference sentences.
+    if (!rm.is_embed or (rules.len == 0 and memories.len == 0) or rm.fb_embs.len == 0) return null;
+    // 0. Fast meta-feedback & memory-save guard (< 0.002 ms): never short-circuit save/update/preference turns.
     if (looksLikeFeedbackCue(user_prompt)) return null;
     const ca = std.heap.c_allocator;
-    if (rm.rules_hash != rules_h or rm.rule_embs.len != rules.len) {
+    if (rm.rules_hash != state_h or rm.rule_embs.len != rules.len or rm.mem_embs.len != memories.len) {
         rm.clearRuleEmbs();
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const docs = a.alloc([]const u8, rules.len) catch return null;
-        for (rules, 0..) |r, idx| {
-            docs[idx] = if (std.mem.indexOfScalar(u8, r, '\t')) |tab|
-                std.fmt.allocPrint(a, "title: rule | text: {s} Topics: {s}", .{ r[tab + 1 ..], r[0..tab] }) catch return null
-            else
-                std.fmt.allocPrint(a, "title: rule | text: {s}", .{r}) catch return null;
+        if (rules.len > 0) {
+            const docs = a.alloc([]const u8, rules.len) catch return null;
+            for (rules, 0..) |r, idx| {
+                docs[idx] = if (std.mem.indexOfScalar(u8, r, '\t')) |tab|
+                    std.fmt.allocPrint(a, "title: rule | text: {s} Topics: {s}", .{ r[tab + 1 ..], r[0..tab] }) catch return null
+                else
+                    std.fmt.allocPrint(a, "title: rule | text: {s}", .{r}) catch return null;
+            }
+            rm.rule_embs = encodeBatchEmbed(ca, &rm.config, &rm.tok, &rm.xfm, docs) catch return null;
         }
-        rm.rule_embs = encodeBatchEmbed(ca, &rm.config, &rm.tok, &rm.xfm, docs) catch return null;
-        rm.rules_hash = rules_h;
+        if (memories.len > 0) {
+            const mdocs = a.alloc([]const u8, memories.len) catch return null;
+            for (memories, 0..) |m, idx| {
+                mdocs[idx] = if (std.mem.indexOfScalar(u8, m, '\t')) |tab|
+                    std.fmt.allocPrint(a, "title: memory | text: {s} Topics: {s}", .{ m[tab + 1 ..], m[0..tab] }) catch return null
+                else
+                    std.fmt.allocPrint(a, "title: memory | text: {s}", .{m}) catch return null;
+            }
+            rm.mem_embs = encodeBatchEmbed(ca, &rm.config, &rm.tok, &rm.xfm, mdocs) catch return null;
+        }
+        rm.rules_hash = state_h;
     }
 
     var q_arena = std.heap.ArenaAllocator.init(gpa);
@@ -335,7 +362,7 @@ fn tryRouteByEmbedding(
     const q_vecs = encodeBatchEmbed(gpa, &rm.config, &rm.tok, &rm.xfm, q_list_buf[0..q_count]) catch return null;
     defer CachedRouterModel.freeEmbs(gpa, q_vecs);
 
-    // 1. Feedback-intent guard: any prompt near meta-feedback prototypes ALWAYS escalates to LLM.
+    // 1. Feedback & memory-save prototype guard: escalate anything near save/preference intent.
     var max_fb: f32 = -1.0;
     for (q_vecs) |qv| {
         for (rm.fb_embs) |fe| {
@@ -345,41 +372,71 @@ fn tryRouteByEmbedding(
     }
     if (max_fb >= 0.30) return null;
 
-    // 2. Score every rule (max across full prompt and pre-colon task prefix).
-    var best_s: f32 = -1.0;
-    var second_s: f32 = -1.0;
-    var best_idx: usize = 0;
+    // 2. Score behavioral rules.
+    var best_r: f32 = -1.0;
+    var second_r: f32 = -1.0;
+    var best_r_idx: usize = 0;
     for (rm.rule_embs, 0..) |re, idx| {
         var s: f32 = -1.0;
         for (q_vecs) |qv| {
             const d = dotF32(qv, re);
             if (d > s) s = d;
         }
-        if (s > best_s) {
-            second_s = best_s;
-            best_s = s;
-            best_idx = idx;
-        } else if (s > second_s) {
-            second_s = s;
+        if (s > best_r) {
+            second_r = best_r;
+            best_r = s;
+            best_r_idx = idx;
+        } else if (s > second_r) {
+            second_r = s;
         }
     }
-    const gap: f32 = if (rm.rule_embs.len > 1) best_s - second_s else best_s;
+    const gap_r: f32 = if (rm.rule_embs.len > 1) best_r - second_r else best_r;
+    const r_none = (rm.rule_embs.len == 0) or (best_r < 0.135 and gap_r < 0.045);
+    const r_hit = (rm.rule_embs.len > 0) and (best_r >= 0.180 and gap_r >= 0.045 and best_r_idx < 32);
 
-    // 3. Conservative three-zone decision (zero false-positive off-target guarantee):
-    //    - Clearly distant from all rules -> fast NONE (~4 ms)
-    //    - High similarity + clear margin over #2 -> fast MATCH (~4 ms)
-    //    - Everything else (gray zone / tie) -> return null to escalate to 27B semantic router
-    if (best_s < 0.135 and gap < 0.045) return .{ .kind = .none };
-    if (best_s >= 0.180 and gap >= 0.045 and best_idx < 32) {
-        return .{ .kind = .match_rules, .matched_mask = @as(u32, 1) << @intCast(best_idx) };
+    // 3. Score factual memories.
+    var best_m: f32 = -1.0;
+    var second_m: f32 = -1.0;
+    var best_m_idx: usize = 0;
+    for (rm.mem_embs, 0..) |me, idx| {
+        var s: f32 = -1.0;
+        for (q_vecs) |qv| {
+            const d = dotF32(qv, me);
+            if (d > s) s = d;
+        }
+        if (s > best_m) {
+            second_m = best_m;
+            best_m = s;
+            best_m_idx = idx;
+        } else if (s > second_m) {
+            second_m = s;
+        }
+    }
+    const gap_m: f32 = if (rm.mem_embs.len > 1) best_m - second_m else best_m;
+    const m_none = (rm.mem_embs.len == 0) or (best_m < 0.135 and gap_m < 0.045);
+    const m_hit = (rm.mem_embs.len > 0) and (best_m >= 0.180 and gap_m >= 0.045 and best_m_idx < 32);
+
+    // 4. Conservative three-zone decision across BOTH banks (zero false-positive off-target guarantee):
+    if (r_none and m_none) return .{ .kind = .none };
+    if ((r_hit or r_none) and (m_hit or m_none)) {
+        const rmask: u32 = if (r_hit) (@as(u32, 1) << @intCast(best_r_idx)) else 0;
+        const mmask: u32 = if (m_hit) (@as(u32, 1) << @intCast(best_m_idx)) else 0;
+        if (rmask != 0 or mmask != 0) {
+            return .{ .kind = .match_rules, .matched_mask = rmask, .memory_mask = mmask };
+        }
     }
     return null;
 }
 
-fn hashRules(rules: []const []const u8) u64 {
+fn hashState(rules: []const []const u8, memories: []const []const u8) u64 {
     var h = std.hash.Fnv1a_64.init();
     for (rules) |r| {
         h.update(r);
+        h.update("\n");
+    }
+    h.update("\x00MEM\x00");
+    for (memories) |m| {
+        h.update(m);
         h.update("\n");
     }
     return h.final();
@@ -394,10 +451,10 @@ fn hashPrompt(prompt: []const u8) u64 {
 fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *host.AblationRouteOut) !void {
     const gpa = req.allocator;
     const io = local(req.io);
-    const rules_h = hashRules(req.rules);
+    const state_h = hashState(req.rules, req.memories);
     const prompt_h = hashPrompt(req.user_prompt);
     for (g_route_lru) |e| {
-        if (e.valid and e.rules_hash == rules_h and e.prompt_hash == prompt_h) {
+        if (e.valid and e.rules_hash == state_h and e.prompt_hash == prompt_h) {
             out.* = e.out;
             return;
         }
@@ -405,9 +462,9 @@ fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *hos
 
     const has_router = if (req.router_model_dir) |rd| g_router_model.ensureLoaded(io, rd) else false;
     if (has_router and g_router_model.is_embed) {
-        if (tryRouteByEmbedding(gpa, &g_router_model, req.rules, rules_h, req.user_prompt)) |fast| {
+        if (tryRouteByEmbedding(gpa, &g_router_model, req.rules, req.memories, state_h, req.user_prompt)) |fast| {
             out.* = fast;
-            g_route_lru[g_route_lru_next] = .{ .rules_hash = rules_h, .prompt_hash = prompt_h, .out = fast, .valid = true };
+            g_route_lru[g_route_lru_next] = .{ .rules_hash = state_h, .prompt_hash = prompt_h, .out = fast, .valid = true };
             g_route_lru_next = (g_route_lru_next + 1) % g_route_lru.len;
             return;
         }
@@ -422,11 +479,12 @@ fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *hos
     const a = arena_state.allocator();
 
     const sys_msg =
-        "Classify the user's message against the numbered standing rules. Output ONLY one of these 4 exact labels (no explanation):\n" ++
-        "- MATCH <ids> : user is asking to PERFORM a concrete task or answer a question right now (e.g. explaining a code snippet, summarizing an article/paragraph, writing an email, giving a recipe, answering a question) AND it matches one or more rules above by intent or topics (directly or implicitly). Check ALL rules and ALWAYS include the most specific domain rule (e.g. sorting algorithms over generic code), comma-separated.\n" ++
-        "- NONE : user is asking to perform a concrete task or answer a question right now that matches NO standing rule (e.g. general science, history, biology, fiction).\n" ++
-        "- FEEDBACK_SPECIFIC : user is NOT asking to perform a task right now — instead they are teaching a NEW standing style/format/behavior preference for future replies that names ANY task, domain, artifact, or audience (e.g. 'When X, always Y', 'Cut the fluff when doing code reviews', 'Explain math concepts like I'm 12', 'No markdown tables in Slack', 'Use active voice in documentation drafts', 'Prefer TypeScript over JS', 'Don't apologize when I correct a bug', 'Return raw JSON only for API examples').\n" ++
-        "- FEEDBACK_VAGUE : user is NOT asking to perform a task — instead giving broad style feedback with ZERO task, domain, artifact, or audience (e.g. 'Stop being so wordy', 'Be less formal').";
+        "Classify the user's message against the standing rules (1, 2, ...) and saved memories (M1, M2, ...). Output ONLY one of these 5 exact labels (no explanation):\n" ++
+        "- MATCH <ids> : user is asking to PERFORM a concrete task or answer a question right now (e.g. explaining code, summarizing text, writing an email, asking about a saved fact like their dog/port/city) AND it matches one or more standing rules or saved memories above. List ALL matching IDs comma-separated (e.g. 'MATCH 7', 'MATCH M2', or 'MATCH 3, M1'); always include the most specific domain rule.\n" ++
+        "- NONE : user is asking to perform a concrete task or answer a question right now that matches NO standing rule and NO saved memory (e.g. general science, history, biology, fiction).\n" ++
+        "- MEMORY_SAVE : user is telling you to REMEMBER a personal/project fact, UPDATE an outdated saved fact, or FORGET a saved fact (e.g. 'Remember my dog is Max', 'Keep in mind prod runs on port 8443', 'Actually we moved prod to port 9000', 'I moved from Austin to Denver', 'Forget my old port'). NOT a general style/formatting rule.\n" ++
+        "- FEEDBACK_SPECIFIC : user is NOT asking to perform a task or save a fact — instead teaching a NEW standing style/format/behavior preference for future replies that names ANY task, domain, artifact, or audience (e.g. 'When X, always Y', 'Cut the fluff when doing code reviews', 'Explain math concepts like I'm 12', 'No markdown tables in Slack', 'Use active voice in documentation drafts', 'Prefer TypeScript over JS', 'Don't apologize when I correct a bug', 'Return raw JSON only for API examples').\n" ++
+        "- FEEDBACK_VAGUE : user is giving broad style feedback with ZERO task, domain, artifact, or audience (e.g. 'Stop being so wordy', 'Be less formal').";
 
     var prefix_buf: std.ArrayList(u8) = .empty;
     try prefix_buf.appendSlice(a, "Standing rules:\n");
@@ -441,6 +499,16 @@ fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *hos
             try prefix_buf.appendSlice(a, line);
         }
     }
+    if (req.memories.len > 0) {
+        try prefix_buf.appendSlice(a, "\nSaved memories:\n");
+        for (req.memories, 0..) |m, idx| {
+            const line = if (std.mem.indexOfScalar(u8, m, '\t')) |tab|
+                try std.fmt.allocPrint(a, "M{d}: {s} (topics: {s})\n", .{ idx + 1, m[tab + 1 ..], m[0..tab] })
+            else
+                try std.fmt.allocPrint(a, "M{d}: {s}\n", .{ idx + 1, m });
+            try prefix_buf.appendSlice(a, line);
+        }
+    }
     try prefix_buf.appendSlice(a, "\nUser message:\n");
 
     const full_user = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix_buf.items, req.user_prompt });
@@ -448,14 +516,101 @@ fn runRouteLoaded(lm: *LoadedModel, req: *const host.AblationRouteReq, out: *hos
         .{ .role = "system", .content = sys_msg },
         .{ .role = "user", .content = full_user },
     };
-    const raw = try generateRouteCached(gpa, xfm, b, tok, chat_cfg, &msgs, sys_msg, prefix_buf.items, rules_h);
+    const raw = try generateRouteCached(gpa, xfm, b, tok, chat_cfg, &msgs, sys_msg, prefix_buf.items, state_h);
     defer gpa.free(raw);
-    const parsed = parseRouteReply(raw, req.rules.len);
+    const parsed = parseRouteReply(raw, req.rules.len, req.memories.len);
     out.* = parsed;
-    if (parsed.kind != .feedback_specific) {
-        g_route_lru[g_route_lru_next] = .{ .rules_hash = rules_h, .prompt_hash = prompt_h, .out = parsed, .valid = true };
+    if (parsed.kind != .feedback_specific and parsed.kind != .memory_save) {
+        g_route_lru[g_route_lru_next] = .{ .rules_hash = state_h, .prompt_hash = prompt_h, .out = parsed, .valid = true };
         g_route_lru_next = (g_route_lru_next + 1) % g_route_lru.len;
     }
+}
+
+fn runMemoryLoaded(lm: *LoadedModel, req: *const host.AblationMemoryReq, out: *host.AblationMemoryOut) !void {
+    const gpa = req.allocator;
+    const xfm = lm.transformer orelse return error.ModelNotLoaded;
+    const tok = lm.tokenizer orelse return error.ModelNotLoaded;
+    const chat_cfg = lm.chat_config orelse return error.ModelNotLoaded;
+    const b = xfm.plugin orelse return error.PluginRequiredForAblation;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const sys_msg =
+        "You maintain a user's saved factual memory list. Given existing numbered memories and a new user message, decide whether to ADD a new fact, REPLACE an outdated/contradicted memory, or FORGET a memory.\n" ++
+        "Output EXACTLY 3 lines (no markdown, no extra commentary):\n" ++
+        "ACTION: NEW   OR   ACTION: REPLACE <number>   OR   ACTION: FORGET <number>\n" ++
+        "FACT: <one crisp canonical third-person sentence stating the current up-to-date fact, or empty for FORGET>\n" ++
+        "TOPICS: <6-12 comma-separated lowercase keywords/synonyms for retrieving this fact later>";
+
+    var user_buf: std.ArrayList(u8) = .empty;
+    try user_buf.appendSlice(a, "Existing memories:\n");
+    if (req.memories.len == 0) {
+        try user_buf.appendSlice(a, "(none)\n");
+    } else {
+        for (req.memories, 0..) |m, idx| {
+            const txt = if (std.mem.indexOfScalar(u8, m, '\t')) |tab| m[tab + 1 ..] else m;
+            const line = try std.fmt.allocPrint(a, "{d}: {s}\n", .{ idx + 1, txt });
+            try user_buf.appendSlice(a, line);
+        }
+    }
+    const tail = try std.fmt.allocPrint(a, "\nUser message:\n{s}", .{req.user_prompt});
+    try user_buf.appendSlice(a, tail);
+
+    const msgs = [_]chat_mod.Message{
+        .{ .role = "system", .content = sys_msg },
+        .{ .role = "user", .content = user_buf.items },
+    };
+    const raw = try generateGreedyIsolatedMsgs(gpa, xfm, b, tok, chat_cfg, &msgs, 96);
+    defer gpa.free(raw);
+
+    out.* = .{};
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r`\"'");
+        if (t.len == 0) continue;
+        if (std.ascii.startsWithIgnoreCase(t, "ACTION:")) {
+            const rest = std.mem.trim(u8, t[7..], " \t");
+            if (std.ascii.startsWithIgnoreCase(rest, "NEW")) {
+                out.action = .add;
+            } else if (std.ascii.startsWithIgnoreCase(rest, "REPLACE")) {
+                const num_s = std.mem.trim(u8, rest[7..], " \t#M:");
+                if (std.fmt.parseInt(usize, num_s, 10)) |n| {
+                    if (n >= 1 and n <= req.memories.len) {
+                        out.action = .replace;
+                        out.target_index = @intCast(n - 1);
+                    } else {
+                        out.action = .add;
+                    }
+                } else |_| {
+                    out.action = .add;
+                }
+            } else if (std.ascii.startsWithIgnoreCase(rest, "FORGET")) {
+                const num_s = std.mem.trim(u8, rest[6..], " \t#M:");
+                if (std.fmt.parseInt(usize, num_s, 10)) |n| {
+                    if (n >= 1 and n <= req.memories.len) {
+                        out.action = .forget;
+                        out.target_index = @intCast(n - 1);
+                    }
+                } else |_| {}
+            }
+        } else if (std.ascii.startsWithIgnoreCase(t, "FACT:")) {
+            const val = std.mem.trim(u8, t[5..], " \t\"'");
+            if (val.len > 0) {
+                if (out.fact.len > 0) gpa.free(out.fact);
+                out.fact = try gpa.dupe(u8, val);
+            }
+        } else if (std.ascii.startsWithIgnoreCase(t, "TOPICS:")) {
+            const val = std.mem.trim(u8, t[7..], " \t\"'");
+            if (val.len > 0) {
+                if (out.topics.len > 0) gpa.free(out.topics);
+                out.topics = try gpa.dupe(u8, val);
+            }
+        }
+    }
+    if (out.action == .none and out.fact.len > 0) out.action = .add;
+    if ((out.action == .add or out.action == .replace) and out.fact.len == 0) out.action = .none;
 }
 
 fn generateRouteCached(
@@ -648,6 +803,7 @@ fn generateRouteCached(
             const pt = std.mem.trim(u8, p, " \t\r`\"'");
             if (std.mem.indexOfScalar(u8, p, '\n') != null) break;
             if (std.ascii.eqlIgnoreCase(pt, "NONE")) break;
+            if (std.ascii.eqlIgnoreCase(pt, "MEMORY_SAVE")) break;
             if (std.ascii.eqlIgnoreCase(pt, "FEEDBACK_SPECIFIC")) break;
             if (std.ascii.eqlIgnoreCase(pt, "FEEDBACK_VAGUE")) break;
         }
@@ -658,20 +814,29 @@ fn generateRouteCached(
     return try tok.decode(gpa, out_ids.items, false);
 }
 
-pub fn parseRouteReply(raw: []const u8, num_rules: usize) host.AblationRouteOut {
+pub fn parseRouteReply(raw: []const u8, num_rules: usize, num_memories: usize) host.AblationRouteOut {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n`\"'.*");
+    if (std.ascii.startsWithIgnoreCase(trimmed, "MEMORY_SAVE")) return .{ .kind = .memory_save };
     if (std.ascii.startsWithIgnoreCase(trimmed, "FEEDBACK_SPECIFIC")) return .{ .kind = .feedback_specific };
     if (std.ascii.startsWithIgnoreCase(trimmed, "FEEDBACK_VAGUE")) return .{ .kind = .feedback_vague };
     if (std.ascii.startsWithIgnoreCase(trimmed, "MATCH")) {
-        var mask: u32 = 0;
+        var rmask: u32 = 0;
+        var mmask: u32 = 0;
         var it = std.mem.tokenizeAny(u8, trimmed[5..], " \t\r\n,:;[]()and");
         while (it.next()) |tok| {
-            const n = std.fmt.parseInt(usize, tok, 10) catch continue;
-            if (n >= 1 and n <= num_rules and n <= 32) {
-                mask |= @as(u32, 1) << @intCast(n - 1);
+            if (tok.len >= 2 and (tok[0] == 'M' or tok[0] == 'm')) {
+                const n = std.fmt.parseInt(usize, tok[1..], 10) catch continue;
+                if (n >= 1 and n <= num_memories and n <= 32) {
+                    mmask |= @as(u32, 1) << @intCast(n - 1);
+                }
+            } else {
+                const n = std.fmt.parseInt(usize, tok, 10) catch continue;
+                if (n >= 1 and n <= num_rules and n <= 32) {
+                    rmask |= @as(u32, 1) << @intCast(n - 1);
+                }
             }
         }
-        if (mask != 0) return .{ .kind = .match_rules, .matched_mask = mask };
+        if (rmask != 0 or mmask != 0) return .{ .kind = .match_rules, .matched_mask = rmask, .memory_mask = mmask };
     }
     return .{ .kind = .none };
 }
