@@ -613,25 +613,25 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         const lw = &ml[layer_idx];
         const entry = &entries[layer_idx];
 
+        // Band entry (`layer_lo > 0`, `layer_idx == layer_lo`): flush the deferred hyper-connection writes,
+        // then project the whole stream `[B, S, hc*hidden] -> [B, S*hc, hidden]` in ONE fused dispatch and
+        // reshape back — the incoming residual enters the band ablated.
+        if (armed_abl) |aa| if (ablate.bandEntryAt(aa, layer_idx)) {
+            try self.hcFlush(&h, batch, seq_len, &pending);
+            var h_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h_flat);
+            try mlx.check(mlx.mlx_reshape(&h_flat, h, &[_]c_int{ batch, seq_len * hc, @intCast(cfg.hidden_size) }, 3, self.s));
+            const ablated_flat = try ablate.apply(h_flat, aa, self.s);
+            defer _ = mlx.mlx_array_free(ablated_flat);
+            var h_back = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h_back);
+            try mlx.check(mlx.mlx_reshape(&h_back, ablated_flat, &[_]c_int{ batch, seq_len, hc * @as(c_int, @intCast(cfg.hidden_size)) }, 3, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = h_back;
+        };
+
         if (lw.ple) |*pw| {
             try self.hcFlush(&h, batch, seq_len, &pending);
-            // Band entry (`layer_lo > 0`, `layer_idx == layer_lo`): flush the deferred hyper-connection writes,
-            // then project the whole stream `[B, S, hc*hidden] -> [B, S*hc, hidden]` in ONE fused dispatch and
-            // reshape back — the incoming residual enters the band ablated.
-            if (armed_abl) |aa| if (ablate.bandEntryAt(aa, layer_idx)) {
-                try self.hcFlush(&h, batch, seq_len, &pending);
-                var h_flat = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(h_flat);
-                try mlx.check(mlx.mlx_reshape(&h_flat, h, &[_]c_int{ batch, seq_len * hc, @intCast(cfg.hidden_size) }, 3, self.s));
-                const ablated_flat = try ablate.apply(h_flat, aa, self.s);
-                _ = mlx.mlx_array_free(h_flat);
-                var h_back = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(h_back);
-                try mlx.check(mlx.mlx_reshape(&h_back, ablated_flat, &[_]c_int{ batch, seq_len, hc * @as(c_int, @intCast(cfg.hidden_size)) }, 3, self.s));
-                _ = mlx.mlx_array_free(ablated_flat);
-                _ = mlx.mlx_array_free(h);
-                h = h_back;
-            };
             const add = try self.pleForward(ctx, h, token_ids, pw, entry, layer_idx, batch, seq_len);
             defer _ = mlx.mlx_array_free(add);
             var h_ple = mlx.mlx_array_new();

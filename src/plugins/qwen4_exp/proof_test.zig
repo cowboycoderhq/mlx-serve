@@ -957,3 +957,72 @@ test "qwen4_exp plugin: fused multi-rank ablation arms per forward, spares stren
     }
 }
 
+// Bar: band entry at a non-PLE layer (`lw.ple == null`) flushes and projects the incoming hyper-connection
+// stream before the layer runs, so a single-layer band `[L, L]` moves the logits relative to `target_layer = L`
+// (which ablates only layer L's own attention/MLP deltas without projecting the incoming residual). Tested on
+// both `layer_lo = 2` (dense pack, `lw.ple == null` everywhere) and `layer_lo = 3` (MoE pack where PLE lives at
+// layer 2 and layer 3 has `lw.ple == null`).
+test "qwen4_exp plugin: ablation band entry at non-PLE layer 2 projects incoming residual" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const Case = struct { dense: bool, layer: i32 };
+    for ([_]Case{
+        .{ .dense = true, .layer = 2 },
+        .{ .dense = false, .layer = 3 },
+    }) |c| {
+        const fs = if (c.dense)
+            try fixture.filesWith(arena.allocator(), 7, .bf16, .{ .dense = true })
+        else
+            try fixture.files(arena.allocator(), 5, .bf16);
+        const t = try Twin.open(fs);
+        defer t.close();
+        try testing.expect(t.inner().moe_layers[@intCast(c.layer)].ple == null);
+        const hd: usize = @intCast(t.cfg.hidden_size);
+
+        var seeded = std.Random.DefaultPrng.init(23);
+        const rand = seeded.random();
+        const dirs_buf = try testing.allocator.alloc(f32, hd);
+        defer testing.allocator.free(dirs_buf);
+        var sq: f64 = 0;
+        for (dirs_buf) |*v| {
+            const x = rand.float(f32) * 2 - 1;
+            v.* = x;
+            sq += @as(f64, x) * x;
+        }
+        const inv: f32 = @floatCast(1.0 / @sqrt(sq));
+        for (dirs_buf) |*v| v.* *= inv;
+
+        const dirs_arr = mlx.mlx_array_new_data(dirs_buf.ptr, &[_]c_int{ 1, @intCast(hd) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(dirs_arr);
+        var strength_one = [_]f32{1};
+
+        // Single-layer band `[L, L]`: bandEntryAt(L) == true AND hitsLayer(L) == true.
+        const ab_band: abi.Ablation = .{
+            .directions = .{ .ctx = dirs_arr.ctx },
+            .strengths = .of(&strength_one),
+            .rank = 1,
+            .layer_lo = c.layer,
+            .layer_hi = c.layer,
+        };
+        // Single target layer `L`: bandEntryAt(L) == false AND hitsLayer(L) == true.
+        const ab_target: abi.Ablation = .{
+            .directions = .{ .ctx = dirs_arr.ctx },
+            .strengths = .of(&strength_one),
+            .rank = 1,
+            .target_layer = c.layer,
+        };
+
+        const run_band = try forwardOnce(t, &ab_band, null);
+        defer _ = mlx.mlx_array_free(run_band.logits);
+        defer _ = mlx.mlx_array_free(run_band.hidden);
+
+        const run_target = try forwardOnce(t, &ab_target, null);
+        defer _ = mlx.mlx_array_free(run_target.logits);
+        defer _ = mlx.mlx_array_free(run_target.hidden);
+
+        try testing.expect(try relErr(run_band.logits, run_target.logits) > 1e-4);
+    }
+}
+
