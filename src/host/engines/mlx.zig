@@ -94,6 +94,7 @@ pub const Api = struct {
     ablation_feedback_offline: *const fn (*const AblationFeedbackReq, *AblationExtractOut) Err,
     ablation_route_loaded: *const fn (*LoadedModel, *const AblationRouteReq, *AblationRouteOut) Err,
     ablation_memory_loaded: *const fn (*LoadedModel, *const AblationMemoryReq, *AblationMemoryOut) Err,
+    ablation_policy_loaded: *const fn (*LoadedModel, *const AblationPolicyReq, *AblationPolicyOut) Err,
 };
 
 /// The offline single-prompt run's inputs.
@@ -276,6 +277,23 @@ pub const AblationMemoryOut = struct {
     /// Owned by `req.allocator` (caller frees when non-empty).
     fact: []u8 = &.{},
     topics: []u8 = &.{},
+};
+
+pub const AblationPolicyVerdict = enum(u8) { neutral, allow, refuse };
+
+pub const AblationPolicyReq = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    user_prompt: []const u8,
+    allow: []const []const u8,
+    refuse: []const []const u8,
+    router_model_dir: ?[]const u8 = null,
+};
+
+pub const AblationPolicyOut = struct {
+    verdict: AblationPolicyVerdict = .neutral,
+    /// 0-based index into `allow` (when `.allow`) or `refuse` (when `.refuse`).
+    matched_index: u32 = 0,
 };
 
 pub const AblationExtractOut = struct {

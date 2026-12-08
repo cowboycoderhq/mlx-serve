@@ -17,6 +17,73 @@ const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
 pub const Engine = enum { mlx, ane, ds4, llama };
 
+/// Per-model topic policy (`ablation_policy` in `model-settings.json`): lets users pick which topics
+/// are explicitly allowed (un-refused via directional ablation) and which are explicitly refused.
+/// Hot-reloaded per request without unloading or restarting the model.
+pub const AblationPolicy = struct {
+    allow: [][]u8 = &.{},
+    refuse: [][]u8 = &.{},
+    profile: ?[]u8 = null,
+    strength: f32 = 1.0,
+
+    pub fn isEmpty(self: AblationPolicy) bool {
+        return self.allow.len == 0 and self.refuse.len == 0;
+    }
+
+    pub fn deinit(self: *AblationPolicy, alloc: std.mem.Allocator) void {
+        for (self.allow) |s| alloc.free(s);
+        if (self.allow.len > 0) alloc.free(self.allow);
+        for (self.refuse) |s| alloc.free(s);
+        if (self.refuse.len > 0) alloc.free(self.refuse);
+        if (self.profile) |p| alloc.free(p);
+        self.* = .{};
+    }
+};
+
+fn parseTopicArray(alloc: std.mem.Allocator, v: ?std.json.Value) [][]u8 {
+    const val = v orelse return &.{};
+    if (val != .array) return &.{};
+    var list: std.ArrayList([]u8) = .empty;
+    for (val.array.items) |item| {
+        if (item != .string) continue;
+        const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+        if (trimmed.len == 0 or list.items.len >= 32) continue;
+        const copy = alloc.dupe(u8, trimmed) catch continue;
+        list.append(alloc, copy) catch {
+            alloc.free(copy);
+            continue;
+        };
+    }
+    return list.toOwnedSlice(alloc) catch &.{};
+}
+
+fn parseAblationPolicy(alloc: std.mem.Allocator, obj: std.json.ObjectMap) ?AblationPolicy {
+    const pv = obj.get("ablation_policy") orelse return null;
+    if (pv != .object) return null;
+    var p: AblationPolicy = .{
+        .allow = parseTopicArray(alloc, pv.object.get("allow")),
+        .refuse = parseTopicArray(alloc, pv.object.get("refuse")),
+    };
+    if (p.isEmpty()) {
+        p.deinit(alloc);
+        return null;
+    }
+    if (pv.object.get("profile")) |pr| if (pr == .string) {
+        const t = std.mem.trim(u8, pr.string, " \t\r\n");
+        if (t.len > 0) p.profile = alloc.dupe(u8, t) catch null;
+    };
+    if (pv.object.get("strength")) |sv| switch (sv) {
+        .float => |f| if (f >= 0.0 and f <= 1.0) {
+            p.strength = @floatCast(f);
+        },
+        .integer => |i| if (i >= 0 and i <= 1) {
+            p.strength = @floatFromInt(i);
+        },
+        else => {},
+    };
+    return p;
+}
+
 pub const Override = struct {
     ctx_size: ?u32 = null,
     kv_quant: ?kv_quant.KVQuantConfig = null,
@@ -367,6 +434,16 @@ pub const Cache = struct {
         };
         const e = self.settings.entry(self.settings.keyOf(m)) orelse return .{};
         return if (e == .object) generationProfile(e.object) else .{};
+    }
+
+    /// Per-model topic allow/refuse policy (`ablation_policy` in `model-settings.json`).
+    /// Hot-reloaded per request; caller owns returned strings (`deinit`).
+    pub fn ablationPolicyFor(self: *Cache, io: std.Io, alloc: std.mem.Allocator, model: ModelPath) ?AblationPolicy {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        const e = self.settings.entry(self.settings.keyOf(model)) orelse return null;
+        return if (e == .object) parseAblationPolicy(alloc, e.object) else null;
     }
 
     /// Re-read the file if it changed; lookups call it, and a caller that must

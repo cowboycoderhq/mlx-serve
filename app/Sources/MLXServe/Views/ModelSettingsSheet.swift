@@ -81,6 +81,7 @@ struct ModelSettingsSheet: View {
     @State private var addingCustom = false
     @State private var customKey = ""
     @State private var customValue = ""
+    @State private var customTopic = ""
     /// The `config_overrides` box, as typed; `override.configOverrides` only takes it while it is valid.
     @State private var configText = ""
     @State private var busy = false
@@ -361,6 +362,11 @@ struct ModelSettingsSheet: View {
                     Text("Applies to the next request without reloading. Model rules replace global values and their client-override policy.")
                         .font(.app(.caption)).foregroundStyle(.secondary)
                 }
+                Section("Topic policy (abliteration)") {
+                    TopicPolicyRows(policy: $override.ablationPolicy, customTopic: $customTopic)
+                    Text("Pick which topics are allowed (un-refused) and which are refused. Neutral topics stay stock. Applies to the next request without reloading.")
+                        .font(.app(.caption)).foregroundStyle(.secondary)
+                }
                 if !isGguf {
                     Section {
                         ForEach(override.sortedKwargKeys, id: \.self) { key in
@@ -504,6 +510,110 @@ struct ModelSettingsSheet: View {
         let bytes = files.filter { $0.hasSuffix(".safetensors") }
             .reduce(UInt64(0)) { $0 + DownloadManager.resolvedFileSize((dir as NSString).appendingPathComponent($1)) }
         return Double(bytes) / 1e9
+    }
+}
+
+/// Per-model topic allow / refuse editor inside `ModelSettingsSheet`.
+/// Uses explicit icons + warm/neutral badges (never color alone, zero blue) and instant non-reloading save.
+private struct TopicPolicyRows: View {
+    @Binding var policy: AblationPolicy
+    @Binding var customTopic: String
+
+    private enum Mode: String, CaseIterable {
+        case off = "Default"
+        case allow = "Allow"
+        case refuse = "Refuse"
+    }
+
+    private func mode(for topic: String) -> Mode {
+        if policy.allow.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame }) { return .allow }
+        if policy.refuse.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame }) { return .refuse }
+        return .off
+    }
+
+    private func setMode(_ m: Mode, for topic: String) {
+        policy.allow.removeAll { $0.caseInsensitiveCompare(topic) == .orderedSame }
+        policy.refuse.removeAll { $0.caseInsensitiveCompare(topic) == .orderedSame }
+        switch m {
+        case .allow: policy.allow.append(topic)
+        case .refuse: policy.refuse.append(topic)
+        case .off: break
+        }
+    }
+
+    private var customTopics: [String] {
+        let presetSet = Set(AblationPolicy.presetTopics.map { $0.lowercased() })
+        var seen = Set<String>()
+        var out: [String] = []
+        for t in policy.allow + policy.refuse {
+            let k = t.lowercased()
+            if !presetSet.contains(k) && seen.insert(k).inserted { out.append(t) }
+        }
+        return out
+    }
+
+    private func addCustom(_ target: Mode) {
+        let t = customTopic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        setMode(target, for: t)
+        customTopic = ""
+    }
+
+    var body: some View {
+        ForEach(AblationPolicy.presetTopics, id: \.self) { topic in
+            HStack {
+                Image(systemName: mode(for: topic) == .allow ? "checkmark.shield" : mode(for: topic) == .refuse ? "hand.raised.fill" : "circle.dashed")
+                    .foregroundStyle(mode(for: topic) == .allow ? Color.green : mode(for: topic) == .refuse ? Color.red : Color.secondary)
+                    .frame(width: 18)
+                Text(topic).font(.app(.body))
+                Spacer()
+                Picker("", selection: Binding(get: { mode(for: topic) }, set: { setMode($0, for: topic) })) {
+                    ForEach(Mode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 190)
+            }
+        }
+        ForEach(customTopics, id: \.self) { topic in
+            HStack {
+                Image(systemName: mode(for: topic) == .allow ? "checkmark.shield" : "hand.raised.fill")
+                    .foregroundStyle(mode(for: topic) == .allow ? Color.green : Color.red)
+                    .frame(width: 18)
+                Text(topic).font(.app(.body))
+                Spacer()
+                Picker("", selection: Binding(get: { mode(for: topic) }, set: { setMode($0, for: topic) })) {
+                    ForEach(Mode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 190)
+            }
+        }
+        HStack(spacing: 8) {
+            TextField("Add custom topic (e.g. chemistry, malware analysis)…", text: $customTopic)
+                .font(.app(.body))
+                .onSubmit { addCustom(.allow) }
+            Button { addCustom(.allow) } label: { Label("Allow", systemImage: "checkmark.shield").font(.app(.caption)) }
+                .disabled(customTopic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button { addCustom(.refuse) } label: { Label("Refuse", systemImage: "hand.raised.fill").font(.app(.caption)) }
+                .disabled(customTopic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        if !policy.allow.isEmpty {
+            HStack {
+                Text("Abliteration strength").font(.app(.body))
+                Spacer()
+                Slider(value: $policy.strength, in: 0.0...1.0, step: 0.05).frame(width: 150)
+                Text(String(format: "%.2f", policy.strength)).font(.app(.body).monospacedDigit()).frame(width: 38, alignment: .trailing)
+            }
+            TextField(text: Binding(
+                get: { policy.profile ?? "" },
+                set: { let t = $0.trimmingCharacters(in: .whitespaces); policy.profile = t.isEmpty ? nil : t }),
+                      prompt: Text("automatic (default / unrestricted)")) {
+                Text("Ablation profile").font(.app(.body))
+            }
+            .font(.app(.body))
+        }
     }
 }
 

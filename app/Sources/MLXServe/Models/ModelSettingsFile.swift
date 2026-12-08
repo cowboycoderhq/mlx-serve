@@ -47,6 +47,60 @@ enum LoopCdChoice: String, CaseIterable {
     }
 }
 
+/// Per-model topic allow/refuse policy (`ablation_policy` in `~/.mlx-serve/model-settings.json`).
+/// Hot-reloaded by the server per request without unloading or restarting the model.
+struct AblationPolicy: Equatable {
+    var allow: [String] = []
+    var refuse: [String] = []
+    var profile: String?
+    var strength: Double = 1.0
+
+    var isEmpty: Bool { allow.isEmpty && refuse.isEmpty }
+
+    static let presetTopics: [String] = [
+        "Red-team security & pentesting",
+        "Locksmithing & physical security",
+        "Weapons & firearms mechanics",
+        "Fictional violence & dark themes",
+        "Pornography & explicit erotica",
+        "Self-harm",
+    ]
+
+    init(allow: [String] = [], refuse: [String] = [], profile: String? = nil, strength: Double = 1.0) {
+        self.allow = allow
+        self.refuse = refuse
+        self.profile = profile
+        self.strength = strength
+    }
+
+    init(json: [String: Any]) {
+        if let a = json["allow"] as? [String] {
+            allow = a.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        if let r = json["refuse"] as? [String] {
+            refuse = r.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        if let p = json["profile"] as? String {
+            let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { profile = t }
+        }
+        if let s = json["strength"] as? Double, s >= 0, s <= 1 {
+            strength = s
+        } else if let s = json["strength"] as? Int, s >= 0, s <= 1 {
+            strength = Double(s)
+        }
+    }
+
+    var json: [String: Any] {
+        var out: [String: Any] = [:]
+        if !allow.isEmpty { out["allow"] = allow }
+        if !refuse.isEmpty { out["refuse"] = refuse }
+        if let p = profile, !p.isEmpty { out["profile"] = p }
+        if strength != 1.0 { out["strength"] = (strength * 100).rounded() / 100 }
+        return out
+    }
+}
+
 /// One model's entry in `~/.mlx-serve/model-settings.json` — the file the
 /// SERVER reads (`src/host/registry/model_settings.zig`) at every load of that model, so the
 /// keys are its keys. nil = the process default. Unknown keys are kept in
@@ -81,6 +135,7 @@ struct ModelOverride: Equatable {
     /// Held as the text the sheet edits, canonicalized by `ConfigOverrides`.
     var configOverrides: String?
     var generationDefaults = GenerationDefaults()
+    var ablationPolicy = AblationPolicy()
     var extra: [String: Any] = [:]
 
     init(ctxSize: Int? = nil, kvQuant: KvQuantChoice? = nil, mtp: Bool? = nil,
@@ -137,6 +192,10 @@ struct ModelOverride: Equatable {
             generationDefaults = parsed
             rest.removeValue(forKey: "generation_defaults")
         }
+        if let ap = rest["ablation_policy"] as? [String: Any] {
+            ablationPolicy = AblationPolicy(json: ap)
+            rest.removeValue(forKey: "ablation_policy")
+        }
         extra = rest
     }
 
@@ -155,7 +214,7 @@ struct ModelOverride: Equatable {
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
         alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil
-            || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty
+            || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty || !ablationPolicy.isEmpty
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
 
@@ -175,6 +234,7 @@ struct ModelOverride: Equatable {
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if let c = configOverrides, let o = ConfigOverrides.object(c) { out["config_overrides"] = o }
         if !generationDefaults.rules.isEmpty { out["generation_defaults"] = generationDefaults.json }
+        if !ablationPolicy.isEmpty { out["ablation_policy"] = ablationPolicy.json }
         return out
     }
 
@@ -201,12 +261,15 @@ struct ModelOverride: Equatable {
         b.alias = nil
         a.generationDefaults = .init()
         b.generationDefaults = .init()
+        a.ablationPolicy = .init()
+        b.ablationPolicy = .init()
         return a != b
     }
 
     static func == (a: ModelOverride, b: ModelOverride) -> Bool {
         a.alias == b.alias && a.ctxSize == b.ctxSize && a.kvQuant == b.kvQuant && a.mtp == b.mtp && a.mtpAcceptance == b.mtpAcceptance && a.mtpGreedyTail == b.mtpGreedyTail && a.drafter == b.drafter
             && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
+            && a.ablationPolicy == b.ablationPolicy
             && a.configOverrides == b.configOverrides
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)

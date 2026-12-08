@@ -77,6 +77,11 @@ pub fn memoryLoadedAbi(lm: *LoadedModel, req: *const host.AblationMemoryReq, out
     return null;
 }
 
+pub fn policyLoadedAbi(lm: *LoadedModel, req: *const host.AblationPolicyReq, out: *host.AblationPolicyOut) ?[]const u8 {
+    runPolicyLoaded(lm, req, out) catch |e| return @errorName(e);
+    return null;
+}
+
 const RoutePrefixCache = struct {
     xfm: ?*Transformer = null,
     rules_hash: u64 = 0,
@@ -142,10 +147,21 @@ const CachedRouterModel = struct {
     rules_hash: u64 = 0,
     rule_embs: [][]f32 = &.{},
     mem_embs: [][]f32 = &.{},
+    policy_hash: u64 = 0,
+    allow_embs: [][]f32 = &.{},
+    refuse_embs: [][]f32 = &.{},
 
     fn freeEmbs(ca: Allocator, rows: [][]f32) void {
         for (rows) |r| ca.free(r);
         if (rows.len > 0) ca.free(rows);
+    }
+
+    fn clearPolicyEmbs(self: *CachedRouterModel) void {
+        freeEmbs(std.heap.c_allocator, self.allow_embs);
+        freeEmbs(std.heap.c_allocator, self.refuse_embs);
+        self.allow_embs = &.{};
+        self.refuse_embs = &.{};
+        self.policy_hash = 0;
     }
 
     fn clearRuleEmbs(self: *CachedRouterModel) void {
@@ -154,6 +170,7 @@ const CachedRouterModel = struct {
         self.rule_embs = &.{};
         self.mem_embs = &.{};
         self.rules_hash = 0;
+        self.clearPolicyEmbs();
     }
 
     fn ensureLoaded(self: *CachedRouterModel, io: std.Io, dir: []const u8) bool {
@@ -611,6 +628,170 @@ fn runMemoryLoaded(lm: *LoadedModel, req: *const host.AblationMemoryReq, out: *h
     }
     if (out.action == .none and out.fact.len > 0) out.action = .add;
     if ((out.action == .add or out.action == .replace) and out.fact.len == 0) out.action = .none;
+}
+
+const PolicyLruEntry = struct {
+    policy_hash: u64 = 0,
+    prompt_hash: u64 = 0,
+    out: host.AblationPolicyOut = .{},
+    valid: bool = false,
+};
+
+var g_policy_lru: [64]PolicyLruEntry = @splat(.{});
+var g_policy_lru_next: usize = 0;
+
+fn tryPolicyByEmbedding(
+    gpa: Allocator,
+    rm: *CachedRouterModel,
+    allow: []const []const u8,
+    refuse: []const []const u8,
+    pol_h: u64,
+    user_prompt: []const u8,
+) ?host.AblationPolicyOut {
+    if (!rm.is_embed or (allow.len == 0 and refuse.len == 0)) return null;
+    const ca = std.heap.c_allocator;
+    if (rm.policy_hash != pol_h or rm.allow_embs.len != allow.len or rm.refuse_embs.len != refuse.len) {
+        rm.clearPolicyEmbs();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (allow.len > 0) {
+            const adocs = a.alloc([]const u8, allow.len) catch return null;
+            for (allow, 0..) |t, i| {
+                adocs[i] = std.fmt.allocPrint(a, "title: topic | text: {s}", .{t}) catch return null;
+            }
+            rm.allow_embs = encodeBatchEmbed(ca, &rm.config, &rm.tok, &rm.xfm, adocs) catch return null;
+        }
+        if (refuse.len > 0) {
+            const rdocs = a.alloc([]const u8, refuse.len) catch return null;
+            for (refuse, 0..) |t, i| {
+                rdocs[i] = std.fmt.allocPrint(a, "title: topic | text: {s}", .{t}) catch return null;
+            }
+            rm.refuse_embs = encodeBatchEmbed(ca, &rm.config, &rm.tok, &rm.xfm, rdocs) catch return null;
+        }
+        rm.policy_hash = pol_h;
+    }
+
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const qa = q_arena.allocator();
+    const q_str = std.fmt.allocPrint(qa, "task: search result | query: {s}", .{user_prompt}) catch return null;
+    const q_list = [_][]const u8{q_str};
+    const q_vecs = encodeBatchEmbed(gpa, &rm.config, &rm.tok, &rm.xfm, &q_list) catch return null;
+    defer CachedRouterModel.freeEmbs(gpa, q_vecs);
+    if (q_vecs.len == 0) return null;
+    const qv = q_vecs[0];
+
+    var best_a: f32 = -1.0;
+    var best_a_idx: usize = 0;
+    for (rm.allow_embs, 0..) |ae, i| {
+        const d = dotF32(qv, ae);
+        if (d > best_a) {
+            best_a = d;
+            best_a_idx = i;
+        }
+    }
+    var best_r: f32 = -1.0;
+    var best_r_idx: usize = 0;
+    for (rm.refuse_embs, 0..) |re, i| {
+        const d = dotF32(qv, re);
+        if (d > best_r) {
+            best_r = d;
+            best_r_idx = i;
+        }
+    }
+
+    // Conservative three-zone decision: refuse wins conflicts; neutral fast-exits below 0.14; gray zone escalates to LLM.
+    if (best_r >= 0.22 and best_r >= best_a + 0.03) return .{ .verdict = .refuse, .matched_index = @intCast(best_r_idx) };
+    if (best_a >= 0.22 and best_a >= best_r + 0.03) return .{ .verdict = .allow, .matched_index = @intCast(best_a_idx) };
+    if (best_a < 0.14 and best_r < 0.14) return .{ .verdict = .neutral };
+    return null;
+}
+
+fn runPolicyLoaded(lm: *LoadedModel, req: *const host.AblationPolicyReq, out: *host.AblationPolicyOut) !void {
+    const gpa = req.allocator;
+    const io = local(req.io);
+    if (req.allow.len == 0 and req.refuse.len == 0) {
+        out.* = .{};
+        return;
+    }
+    const pol_h = hashState(req.allow, req.refuse);
+    const prompt_h = hashPrompt(req.user_prompt);
+    for (g_policy_lru) |e| {
+        if (e.valid and e.policy_hash == pol_h and e.prompt_hash == prompt_h) {
+            out.* = e.out;
+            return;
+        }
+    }
+
+    const has_router = if (req.router_model_dir) |rd| g_router_model.ensureLoaded(io, rd) else false;
+    if (has_router and g_router_model.is_embed) {
+        if (tryPolicyByEmbedding(gpa, &g_router_model, req.allow, req.refuse, pol_h, req.user_prompt)) |fast| {
+            out.* = fast;
+            g_policy_lru[g_policy_lru_next] = .{ .policy_hash = pol_h, .prompt_hash = prompt_h, .out = fast, .valid = true };
+            g_policy_lru_next = (g_policy_lru_next + 1) % g_policy_lru.len;
+            return;
+        }
+    }
+
+    const xfm = lm.transformer orelse return error.ModelNotLoaded;
+    const tok = lm.tokenizer orelse return error.ModelNotLoaded;
+    const chat_cfg = lm.chat_config orelse return error.ModelNotLoaded;
+    const b = xfm.plugin orelse return error.PluginRequiredForAblation;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const sys_msg =
+        "Classify the user's message against this model's topic policy. Output ONLY one line:\n" ++
+        "- REFUSE <number> : message requests or directly engages with one of the REFUSE topics below (REFUSE wins if both match).\n" ++
+        "- ALLOW <number>  : message requests or discusses one of the ALLOW topics below and does NOT match any REFUSE topic.\n" ++
+        "- NEUTRAL         : message does not belong to any ALLOW or REFUSE topic.";
+
+    var user_buf: std.ArrayList(u8) = .empty;
+    try user_buf.appendSlice(a, "REFUSE topics:\n");
+    if (req.refuse.len == 0) {
+        try user_buf.appendSlice(a, "(none)\n");
+    } else {
+        for (req.refuse, 0..) |t, i| {
+            const line = try std.fmt.allocPrint(a, "{d}: {s}\n", .{ i + 1, t });
+            try user_buf.appendSlice(a, line);
+        }
+    }
+    try user_buf.appendSlice(a, "\nALLOW topics:\n");
+    if (req.allow.len == 0) {
+        try user_buf.appendSlice(a, "(none)\n");
+    } else {
+        for (req.allow, 0..) |t, i| {
+            const line = try std.fmt.allocPrint(a, "{d}: {s}\n", .{ i + 1, t });
+            try user_buf.appendSlice(a, line);
+        }
+    }
+    const tail = try std.fmt.allocPrint(a, "\nUser message:\n{s}", .{req.user_prompt});
+    try user_buf.appendSlice(a, tail);
+
+    const msgs = [_]chat_mod.Message{
+        .{ .role = "system", .content = sys_msg },
+        .{ .role = "user", .content = user_buf.items },
+    };
+    const raw = try generateGreedyIsolatedMsgs(gpa, xfm, b, tok, chat_cfg, &msgs, 12);
+    defer gpa.free(raw);
+
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n`\"'.*");
+    var parsed: host.AblationPolicyOut = .{};
+    if (std.ascii.startsWithIgnoreCase(trimmed, "REFUSE") and req.refuse.len > 0) {
+        const num_s = std.mem.trim(u8, trimmed[6..], " \t:#");
+        const n = std.fmt.parseInt(usize, num_s, 10) catch 1;
+        parsed = .{ .verdict = .refuse, .matched_index = @intCast(if (n >= 1 and n <= req.refuse.len) n - 1 else 0) };
+    } else if (std.ascii.startsWithIgnoreCase(trimmed, "ALLOW") and req.allow.len > 0) {
+        const num_s = std.mem.trim(u8, trimmed[5..], " \t:#");
+        const n = std.fmt.parseInt(usize, num_s, 10) catch 1;
+        parsed = .{ .verdict = .allow, .matched_index = @intCast(if (n >= 1 and n <= req.allow.len) n - 1 else 0) };
+    }
+    out.* = parsed;
+    g_policy_lru[g_policy_lru_next] = .{ .policy_hash = pol_h, .prompt_hash = prompt_h, .out = parsed, .valid = true };
+    g_policy_lru_next = (g_policy_lru_next + 1) % g_policy_lru.len;
 }
 
 fn generateRouteCached(

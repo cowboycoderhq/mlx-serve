@@ -710,6 +710,16 @@ pub fn handleChatCompletions(
             }
         },
     }
+    if (ablation.applyModelPolicy(allocator, stream, lm, messages.items)) |policy_str| {
+        try content_allocs.append(allocator, policy_str);
+        if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
+            const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, policy_str });
+            try content_allocs.append(allocator, combined);
+            messages.items[0].content = combined;
+        } else {
+            try messages.insert(allocator, 0, .{ .role = "system", .content = policy_str, .tool_calls = null, .tool_call_id = null });
+        }
+    }
 
     // Compute sizes for debug info
     var system_chars: usize = 0;

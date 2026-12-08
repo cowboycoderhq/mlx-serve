@@ -75,6 +75,7 @@ pub const table: host.Api = .{
     .ablation_feedback_offline = @import("ablation_extract.zig").extractFeedbackOfflineAbi,
     .ablation_route_loaded = @import("ablation_extract.zig").routeLoadedAbi,
     .ablation_memory_loaded = @import("ablation_extract.zig").memoryLoadedAbi,
+    .ablation_policy_loaded = @import("ablation_extract.zig").policyLoadedAbi,
 };
 
 fn addr() callconv(.c) *const anyopaque {

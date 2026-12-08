@@ -304,6 +304,11 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .ablation_policy_loaded = struct {
+        fn call(_: *LoadedModel, _: *const host_mlx.AblationPolicyReq, _: *host_mlx.AblationPolicyOut) host_mlx.Err {
+            unreached();
+        }
+    }.call,
 };
 
 pub fn ptr() *const anyopaque {
