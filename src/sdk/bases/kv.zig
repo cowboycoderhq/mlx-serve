@@ -86,6 +86,7 @@ pub fn msa2Slot(c: *const Ctx, layer: u32) ?msa2.Msa2KeyIndexSlot {
         .pager = pager,
         .history_id = cache.mflash_history_id,
         .layer = @intCast(layer),
+        .next_prefetch_layer = if (cache.entries.len > 1) @intCast((layer + 1) % cache.entries.len) else null,
         .spilled_blocks = &entry.mflash_spilled_blocks,
         .block_tokens_out = &entry.mflash_block_tokens,
         .kv_base_tokens = entry.base,

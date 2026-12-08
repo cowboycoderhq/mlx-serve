@@ -364,8 +364,19 @@ pub fn gatedFullAttnProjected(
         {
             if (cache.activeMFlashPager()) |pager| {
                 const kv_entry = &cache.entries[layer];
+                // A host-filled PLE leaf reads as zeros until `flushDeferredPle`; fill it before
+                // any paged arm that will synchronously eval inside `forwardWith` (skipped on the
+                // zero-sync GPU-LUT resident fast path so async PLE stays overlapped).
+                if (ctx.ple_pending) |pp| if (!pp.gpu) {
+                    const total_kv_ple: usize = kv_entry.base + @as(usize, @intCast(mlx.getShape(full_k)[2]));
+                    if (pager.willEvalHost(cache.mflash_history_id, @intCast(layer), total_kv_ple, @intCast(ratio), kv_entry.mflash_spilled_blocks)) {
+                        try self.flushDeferredPle(ctx);
+                    }
+                };
                 const next_l: ?u16 = if (cfg.full_attention_interval > 0 and layer + cfg.full_attention_interval < cfg.num_hidden_layers)
                     @intCast(layer + cfg.full_attention_interval)
+                else if (cfg.full_attention_interval > 0)
+                    @intCast(cfg.full_attention_interval - 1)
                 else
                     null;
                 if (try mflash_pager.qsaPagedDecode(
@@ -425,6 +436,9 @@ pub fn gatedFullAttnProjected(
             var g = ops.Graph.init(self.allocator, self.s);
             defer g.deinit();
             const pager = cache.activeMFlashPager();
+            if (pager != null) {
+                if (ctx.ple_pending) |pp| if (!pp.gpu) try self.flushDeferredPle(ctx);
+            }
             const sparse_out = try msa2.gqaSparseAttentionWithCache(
                 &g,
                 q_rope,

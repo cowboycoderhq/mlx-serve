@@ -959,6 +959,7 @@ pub const Msa2KeyIndexSlot = struct {
     pager: ?*mflash_pager.MFlashKvPager = null,
     history_id: u32 = 0,
     layer: u16 = 0,
+    next_prefetch_layer: ?u16 = null,
     spilled_blocks: ?*u32 = null,
     block_tokens_out: ?*u32 = null,
     /// Absolute token offset of row 0 in `k`/`v` (nonzero after `KVCache.shedColdRows`).
@@ -1170,11 +1171,11 @@ pub fn gqaSparseAttentionWithCache(
                 if (slot.pager) |pager| {
                     var local_spilled: u32 = if (slot.spilled_blocks) |sp| sp.* else 0;
                     var local_bt: u32 = if (slot.block_tokens_out) |bt| bt.* else block_size;
-                    if (try mflash_pager.qsaPagedDecode(
+                    if (try mflash_pager.attendPagedSelection(
                         pager,
                         slot.history_id,
                         slot.layer,
-                        null,
+                        slot.next_prefetch_layer,
                         q,
                         k,
                         v,

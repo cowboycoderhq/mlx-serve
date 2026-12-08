@@ -30,6 +30,7 @@ const computeMaxSafeContext = @import("admission.zig").computeMaxSafeContext;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const mflash_pager = @import("../../sdk/kv/mflash_pager.zig");
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
 /// can be unit-tested without standing up a real `LoadedModel`. Caller owns
@@ -326,7 +327,32 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
+    const mflash_json = if (mflash_pager.activeGlobalStats()) |ps|
+        try std.fmt.allocPrint(
+            allocator,
+            ",\"mflash_kv\":{{\"hits\":{d},\"misses\":{d},\"ssd_reads\":{d},\"ssd_writes\":{d},\"lazy_writebacks\":{d},\"evictions\":{d},\"spec_prefetch_hits\":{d},\"spec_prefetch_submitted\":{d},\"blocks_spilled\":{d},\"gpu_lut_steps\":{d},\"direct_slab_steps\":{d},\"fallback_gather_steps\":{d},\"lut_rebuilds\":{d},\"resident_layers\":{d},\"paged_layers\":{d}}}",
+            .{
+                ps.hits,
+                ps.misses,
+                ps.ssd_reads,
+                ps.ssd_writes,
+                ps.lazy_writebacks,
+                ps.evictions,
+                ps.spec_prefetch_hits,
+                ps.spec_prefetch_submitted,
+                ps.blocks_spilled,
+                ps.gpu_lut_steps,
+                ps.direct_slab_steps,
+                ps.fallback_gather_steps,
+                ps.lut_rebuilds,
+                ps.resident_layers,
+                ps.paged_layers,
+            },
+        )
+    else
+        try allocator.dupe(u8, "");
+    defer allocator.free(mflash_json);
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, mflash_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
