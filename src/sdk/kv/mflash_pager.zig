@@ -36,6 +36,10 @@ const sparse_decode = @import("../blocks/attention/sparse_block/decode.zig");
 pub const BLOCK_BYTES: u32 = mflash_io.BLOCK_BYTES;
 pub const BlockKey = mflash_planner.BlockKey;
 pub const BlockAsk = mflash_planner.BlockAsk;
+/// Default number of newly decoded tokens held in the zero-copy GPU `recent_k`/`recent_v`
+/// window before batch-spilling completed blocks into `gpu_slab` / NVMe.
+/// Eliminates 15/16 of decode-time `mlx_eval` spill syncs and GPU-LUT reallocations.
+pub const DEFAULT_DECODE_SPILL_BATCH_TOKENS: u32 = 64;
 
 /// Test seam overriding the configured active-KV RAM slab budget in bytes (null reads env).
 pub var configured_ram_override: ?u64 = null;
@@ -163,12 +167,19 @@ pub const PagerStats = struct {
     hits: u64 = 0,
     misses: u64 = 0,
     ssd_reads: u64 = 0,
+    ssd_writes: u64 = 0,
+    lazy_writebacks: u64 = 0,
     evictions: u64 = 0,
     spec_prefetch_hits: u64 = 0,
     spec_prefetch_submitted: u64 = 0,
     blocks_spilled: u64 = 0,
     pages_spilled: u64 = 0,
     gpu_lut_steps: u64 = 0,
+    direct_slab_steps: u64 = 0,
+    fallback_gather_steps: u64 = 0,
+    lut_rebuilds: u64 = 0,
+    resident_layers: u64 = 0,
+    paged_layers: u64 = 0,
 
     pub fn hitRate(self: PagerStats) f64 {
         const denom = self.hits + self.misses;
@@ -268,6 +279,9 @@ const GpuBlockSlab = struct {
     /// Reusable page-aligned DMA scratch buffer for NVMe cold-miss reads (sized to max miss wave).
     io_scratch: []align(BLOCK_BYTES) u8 = &.{},
     last_seen_evictions: u64 = 0,
+    /// True when slot `s` holds a hot-installed block whose authoritative copy is in `gpu_slab`
+    /// and has NOT yet been written back to NVMe. Flushed lazily only if/when `s` is evicted.
+    slot_dirty: []bool,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -289,6 +303,9 @@ const GpuBlockSlab = struct {
 
         var planner = try mflash_planner.CachePlanner.init(allocator, block_cap);
         errdefer planner.deinit();
+        const slot_dirty = try allocator.alloc(bool, block_cap);
+        errdefer allocator.free(slot_dirty);
+        @memset(slot_dirty, false);
 
         const k_shape = [_]c_int{ 1, @intCast(geom.h_kv), @intCast(total_tokens), @intCast(geom.head_dim) };
         const v_shape = [_]c_int{ 1, @intCast(geom.h_kv), @intCast(total_tokens), @intCast(geom.v_head_dim) };
@@ -325,6 +342,7 @@ const GpuBlockSlab = struct {
             .k_ptr = @constCast(k_const),
             .v_ptr = @constCast(v_const),
             .planner = planner,
+            .slot_dirty = slot_dirty,
         };
     }
 
@@ -334,6 +352,8 @@ const GpuBlockSlab = struct {
         self.k = .{ .ctx = null };
         self.v = .{ .ctx = null };
         self.planner.deinit();
+        allocator.free(self.slot_dirty);
+        self.slot_dirty = &.{};
         self.lba_map.deinit(allocator);
         self.free_lbas.deinit(allocator);
         if (self.io_scratch.len > 0) allocator.free(self.io_scratch);
@@ -389,6 +409,21 @@ const GpuBlockSlab = struct {
             @memcpy(self.v_ptr[v_dst_off .. v_dst_off + self.v_head_bytes], blk_flat[v_src_off .. v_src_off + self.v_head_bytes]);
         }
     }
+    fn packSlotToFlat(self: *const GpuBlockSlab, slot_idx: u32, blk_flat: []u8) void {
+        const bt: usize = self.geom.block_tokens;
+        const slot_tok: usize = @as(usize, slot_idx) * bt;
+        @memset(blk_flat, 0);
+        for (0..self.geom.h_kv) |h| {
+            const k_src_off = (h * self.total_tokens + slot_tok) * self.k_row_bytes;
+            const k_dst_off = h * self.k_head_bytes;
+            @memcpy(blk_flat[k_dst_off .. k_dst_off + self.k_head_bytes], self.k_ptr[k_src_off .. k_src_off + self.k_head_bytes]);
+
+            const v_src_off = (h * self.total_tokens + slot_tok) * self.v_row_bytes;
+            const v_dst_off = self.k_blk_bytes + h * self.v_head_bytes;
+            @memcpy(blk_flat[v_dst_off .. v_dst_off + self.v_head_bytes], self.v_ptr[v_src_off .. v_src_off + self.v_head_bytes]);
+        }
+    }
+
 
     fn copySlotToHostGather(
         self: *const GpuBlockSlab,
@@ -432,6 +467,9 @@ const GpuBlockSlab = struct {
 
     fn releaseHistory(self: *GpuBlockSlab, allocator: std.mem.Allocator, history_id: u32) !void {
         _ = try self.planner.invalidateHistory(history_id);
+        for (self.planner.meta, 0..) |m, s_idx| {
+            if (m.key.history_id == history_id) self.slot_dirty[s_idx] = false;
+        }
         var to_remove: std.ArrayList(BlockKey) = .empty;
         defer to_remove.deinit(allocator);
         var it = self.lba_map.iterator();
@@ -442,6 +480,15 @@ const GpuBlockSlab = struct {
             }
         }
         for (to_remove.items) |k| _ = self.lba_map.remove(k);
+        if (self.lba_map.count() == 0) {
+            // All histories cleared: reset monotonic LBA allocator so the next session gets
+            // 100% sequential LBAs (zero random-order fragmentation across requests).
+            self.next_lba = 0;
+            self.free_lbas.clearRetainingCapacity();
+        } else if (self.free_lbas.items.len > 1) {
+            // Sort descending so pop() hands out contiguous ascending LBAs.
+            std.mem.sort(u64, self.free_lbas.items, {}, std.sort.desc(u64));
+        }
     }
 };
 
@@ -456,6 +503,20 @@ const PendingWrite = struct {
         allocator.free(self.buf);
         allocator.free(self.requests);
         allocator.free(self.results);
+    }
+};
+
+const DirtyWriteback = struct {
+    buf: []align(BLOCK_BYTES) u8 = &.{},
+    reqs: []mflash_io.IoRequest = &.{},
+    results: []mflash_io.IoStatus = &.{},
+    n_blocks: usize = 0,
+
+    fn deinit(self: *DirtyWriteback, allocator: std.mem.Allocator) void {
+        if (self.buf.len > 0) allocator.free(self.buf);
+        if (self.reqs.len > 0) allocator.free(self.reqs);
+        if (self.results.len > 0) allocator.free(self.results);
+        self.* = .{};
     }
 };
 
@@ -494,6 +555,12 @@ pub const MFlashKvPager = struct {
     /// Cold logical blocks warmed by speculative prefetch and awaiting consumption.
     warm_spec_blocks: std.AutoHashMapUnmanaged(BlockKey, void) = .{},
     counters: PagerStats = .{},
+    /// Decode-time deferred spill batch threshold in tokens (default 64).
+    decode_spill_batch_tokens: u32 = DEFAULT_DECODE_SPILL_BATCH_TOKENS,
+    /// Reusable demand-path scratch buffers (held under `mutex`, zero steady-state heap churn).
+    scratch_asks: std.ArrayList(BlockAsk) = .empty,
+    scratch_valid_ids: std.ArrayList(u32) = .empty,
+    scratch_sel_map: std.ArrayList(i32) = .empty,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -532,7 +599,7 @@ pub const MFlashKvPager = struct {
     }
 
     pub fn deinit(self: *MFlashKvPager) void {
-        self.finishPendingPrefetchLocked(null);
+        _ = self.finishPendingPrefetchLocked(null);
         self.finishPendingWriteLocked();
         if (self.gpu_slab) |*slab| slab.deinit(self.allocator);
         self.gpu_slab = null;
@@ -544,6 +611,9 @@ pub const MFlashKvPager = struct {
         while (it.next()) |meta| meta.deinit(self.allocator);
         self.layers.deinit(self.allocator);
         self.warm_spec_blocks.deinit(self.allocator);
+        self.scratch_asks.deinit(self.allocator);
+        self.scratch_valid_ids.deinit(self.allocator);
+        self.scratch_sel_map.deinit(self.allocator);
     }
     pub fn allocHistory(self: *MFlashKvPager) u32 {
         self.mutex.lockUncancelable(self.io);
@@ -559,7 +629,7 @@ pub const MFlashKvPager = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        self.finishPendingPrefetchLocked(null);
+        _ = self.finishPendingPrefetchLocked(null);
         self.finishPendingWriteLocked();
         if (self.gpu_slab) |*slab| {
             slab.releaseHistory(self.allocator, history_id) catch {};
@@ -592,7 +662,7 @@ pub const MFlashKvPager = struct {
     pub fn rewindLayer(self: *MFlashKvPager, history_id: u32, layer: u16, spilled_blocks: u32) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.finishPendingPrefetchLocked(null);
+        _ = self.finishPendingPrefetchLocked(null);
         self.finishPendingWriteLocked();
         if (self.layers.getPtr(.{ .history_id = history_id, .layer = layer })) |meta| {
             if (spilled_blocks < meta.spilled_blocks) {
@@ -656,6 +726,151 @@ pub const MFlashKvPager = struct {
         }
     }
 
+    /// True iff `attendPagedSelection` on `(history_id, layer)` at `total_kv` tokens will execute a
+    /// synchronous host `mlx_eval` (either a spill or a non-resident block-ID read). Callers with a
+    /// deferred host-filled leaf (e.g. Qwen 4 `ctx.ple_pending` with `!pp.gpu`) MUST flush it before
+    /// calling `attendPagedSelection` whenever this returns `true`, and may skip flushing when `false`
+    /// (preserving 100% async GPU execution on the resident GPU-LUT fast path).
+    pub fn willEvalHost(
+        self: *MFlashKvPager,
+        history_id: u32,
+        layer: u16,
+        total_kv: usize,
+        block_tokens: u32,
+        caller_spilled_blocks: u32,
+    ) bool {
+        if (block_tokens == 0) return false;
+        const nb: u32 = @intCast(total_kv / block_tokens);
+        if (nb == 0) return false;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const meta = self.layers.get(.{ .history_id = history_id, .layer = layer }) orelse return true;
+        const prev_spilled = @min(caller_spilled_blocks, meta.spilled_blocks);
+        const batch_tokens: u32 = @max(self.decode_spill_batch_tokens, block_tokens);
+        const batch_blocks: u32 = @max(@as(u32, 1), batch_tokens / block_tokens);
+        if (prev_spilled == 0 or nb >= prev_spilled + batch_blocks) return true;
+        if (!meta.all_resident or prev_spilled < 8 or meta.host_lut.items.len < prev_spilled) return true;
+        return false;
+    }
+
+    fn refreshPlannerResidencyLocked(self: *MFlashKvPager, slab: *GpuBlockSlab) void {
+        var non_res_layers: u64 = 0;
+        var it = self.layers.iterator();
+        while (it.next()) |e| {
+            const lk = e.key_ptr.*;
+            const m = e.value_ptr;
+            const is_res = m.all_resident and m.spilled_blocks > 0;
+            slab.planner.setLayerResident(lk.history_id, lk.layer, is_res) catch {};
+            if (!is_res and m.spilled_blocks > 0) non_res_layers += 1;
+        }
+        slab.planner.non_resident_cold_age = if (non_res_layers == 0) 0 else if (non_res_layers == 1) 2 else non_res_layers * 2;
+    }
+
+    fn isLiveDirtyEvictionLocked(self: *const MFlashKvPager, slab: *const GpuBlockSlab, ev_key: BlockKey) bool {
+        if (ev_key.generation != slab.planner.currentGeneration(ev_key.history_id)) return false;
+        const meta = self.layers.get(.{ .history_id = ev_key.history_id, .layer = ev_key.layer }) orelse return false;
+        return ev_key.block_id < meta.spilled_blocks;
+    }
+
+    /// Snapshot any live dirty slots evicted by `misses` out of `slab` BEFORE `slab` slots are overwritten.
+    fn captureDirtyEvictionsFromMissesLocked(
+        self: *MFlashKvPager,
+        slab: *GpuBlockSlab,
+        misses: []const mflash_planner.Miss,
+    ) !DirtyWriteback {
+        var n_dirty: usize = 0;
+        for (misses) |miss| {
+            if (miss.evicted_key) |ev_key| {
+                if (slab.slot_dirty[miss.slot_idx] and self.isLiveDirtyEvictionLocked(slab, ev_key)) {
+                    n_dirty += 1;
+                }
+            }
+        }
+        if (n_dirty == 0) {
+            for (misses) |miss| slab.slot_dirty[miss.slot_idx] = false;
+            return .{};
+        }
+
+        const buf = try self.allocator.alignedAlloc(u8, .fromByteUnits(BLOCK_BYTES), n_dirty * slab.disk_blk_bytes);
+        errdefer self.allocator.free(buf);
+        const reqs = try self.allocator.alloc(mflash_io.IoRequest, n_dirty);
+        errdefer self.allocator.free(reqs);
+        const results = try self.allocator.alloc(mflash_io.IoStatus, n_dirty);
+        errdefer self.allocator.free(results);
+
+        var wi: usize = 0;
+        for (misses) |miss| {
+            if (miss.evicted_key) |ev_key| {
+                if (slab.slot_dirty[miss.slot_idx] and self.isLiveDirtyEvictionLocked(slab, ev_key)) {
+                    const lba = try slab.getOrAllocLba(self.allocator, ev_key);
+                    const dst = buf[wi * slab.disk_blk_bytes .. (wi + 1) * slab.disk_blk_bytes];
+                    slab.packSlotToFlat(miss.slot_idx, dst);
+                    reqs[wi] = .{
+                        .block_id = lba,
+                        .address = dst.ptr,
+                        .len = @intCast(slab.disk_blk_bytes),
+                    };
+                    wi += 1;
+                }
+            }
+            slab.slot_dirty[miss.slot_idx] = false;
+        }
+        return .{
+            .buf = buf,
+            .reqs = reqs,
+            .results = results,
+            .n_blocks = wi,
+        };
+    }
+
+    fn submitDirtyWritebackLocked(
+        self: *MFlashKvPager,
+        slab: *const GpuBlockSlab,
+        wb: *DirtyWriteback,
+        sync_now: bool,
+    ) !void {
+        if (wb.n_blocks == 0) return;
+        self.finishPendingWriteLocked();
+        var wave = try self.pool.submitStriped(wb.reqs[0..wb.n_blocks], .write);
+        self.counters.lazy_writebacks += wb.n_blocks;
+        self.counters.ssd_writes += @as(u64, wb.n_blocks) * @as(u64, slab.ppb);
+        if (sync_now) {
+            wave.finish(wb.results[0..wb.n_blocks]);
+            for (wb.results[0..wb.n_blocks]) |st| {
+                if (st.code != .success) return error.WriteFailed;
+            }
+            wb.deinit(self.allocator);
+        } else {
+            self.pending_write = .{
+                .wave = wave,
+                .buf = wb.buf,
+                .requests = wb.reqs,
+                .results = wb.results,
+            };
+            wb.* = .{};
+        }
+    }
+
+    /// Auto-discover the next paged (`!all_resident`) layer for `history_id` (wrapping around).
+    fn findNextPagedLayerLocked(self: *const MFlashKvPager, history_id: u32, cur_layer: u16) ?u16 {
+        var best_after: ?u16 = null;
+        var best_wrap: ?u16 = null;
+        var it = self.layers.iterator();
+        while (it.next()) |e| {
+            const lk = e.key_ptr.*;
+            if (lk.history_id != history_id or lk.layer == cur_layer) continue;
+            const m = e.value_ptr;
+            if (m.all_resident or m.spilled_blocks == 0 or m.last_selected.items.len == 0) continue;
+            if (lk.layer > cur_layer) {
+                if (best_after == null or lk.layer < best_after.?) best_after = lk.layer;
+            } else {
+                if (best_wrap == null or lk.layer < best_wrap.?) best_wrap = lk.layer;
+            }
+        }
+        return best_after orelse best_wrap;
+    }
+
     fn reconcileResidencyAfterEvictionsLocked(self: *MFlashKvPager, slab: *GpuBlockSlab) void {
         if (slab.planner.stats.evictions == slab.last_seen_evictions) return;
         slab.last_seen_evictions = slab.planner.stats.evictions;
@@ -698,6 +913,7 @@ pub const MFlashKvPager = struct {
                 meta.freeGpuLut();
             }
         }
+        self.refreshPlannerResidencyLocked(slab);
     }
     /// Pack completed historical KV blocks `[first_block .. end_block)` into 4 KiB pages and persist
     /// them to NVMe via `MFlashStore`. `k` and `v` hold rows starting at absolute token `kv_base_tokens`.
@@ -777,39 +993,13 @@ pub const MFlashKvPager = struct {
         const n_blocks: usize = end_block - first_block;
         const total_pages: usize = n_blocks * ppb;
         const disk_blk_bytes: usize = @as(usize, ppb) * BLOCK_BYTES;
-        const total_bytes: usize = n_blocks * disk_blk_bytes;
-
-        const buf = try self.allocator.alignedAlloc(u8, .fromByteUnits(BLOCK_BYTES), total_bytes);
-        var buf_owned = true;
-        defer if (buf_owned) self.allocator.free(buf);
-        const reqs = try self.allocator.alloc(mflash_io.IoRequest, n_blocks);
-        var reqs_owned = true;
-        defer if (reqs_owned) self.allocator.free(reqs);
-        const results = try self.allocator.alloc(mflash_io.IoStatus, n_blocks);
-        var results_owned = true;
-        defer if (results_owned) self.allocator.free(results);
-
         const k_row_bytes: usize = @as(usize, geom.head_dim) * elem_bytes;
         const v_row_bytes: usize = @as(usize, geom.v_head_dim) * elem_bytes;
-
-        for (0..n_blocks) |b_rel| {
-            const blk_flat = buf[b_rel * disk_blk_bytes .. (b_rel + 1) * disk_blk_bytes];
-            @memset(blk_flat, 0);
-            for (0..geom.h_kv) |h| {
-                const k_src_off = (h * span_tokens + b_rel * block_tokens) * k_row_bytes;
-                const k_dst_off = h * k_head_bytes;
-                @memcpy(blk_flat[k_dst_off .. k_dst_off + k_head_bytes], k_raw[k_src_off .. k_src_off + k_head_bytes]);
-
-                const v_src_off = (h * span_tokens + b_rel * block_tokens) * v_row_bytes;
-                const v_dst_off = k_blk_bytes + h * v_head_bytes;
-                @memcpy(blk_flat[v_dst_off .. v_dst_off + v_head_bytes], v_raw[v_src_off .. v_src_off + v_head_bytes]);
-            }
-        }
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        self.finishPendingPrefetchLocked(s);
+        _ = self.finishPendingPrefetchLocked(s);
         self.finishPendingWriteLocked();
 
         const slab = try self.ensureSlabLocked(geom, s);
@@ -837,6 +1027,15 @@ pub const MFlashKvPager = struct {
             }
         }
 
+        // Cold blocks `[0 .. hot_start_rel)` are not kept in `gpu_slab` so they MUST be written to NVMe.
+        // Hot blocks `[hot_start_rel .. n_blocks)` are installed straight into `gpu_slab` with
+        // `slot_dirty = true` — ZERO CPU pack and ZERO NVMe writes unless/until evicted!
+        const n_cold: usize = hot_start_rel;
+        var dirty_evict_lbas: std.ArrayList(u64) = .empty;
+        defer dirty_evict_lbas.deinit(self.allocator);
+        var dirty_evict_bytes: std.ArrayList(u8) = .empty;
+        defer dirty_evict_bytes.deinit(self.allocator);
+
         // Advance planner sequence so hot-install never collides with the previous layer's plan_seq.
         if (hot_start_rel < n_blocks) slab.planner.plan_seq += 1;
         var synced_gpu = false;
@@ -848,20 +1047,26 @@ pub const MFlashKvPager = struct {
                 .block_id = logical_bid,
                 .generation = cur_gen,
             };
-            const lba = try slab.getOrAllocLba(self.allocator, key);
-            reqs[b_rel] = .{
-                .block_id = lba,
-                .address = buf[b_rel * disk_blk_bytes ..].ptr,
-                .len = @intCast(disk_blk_bytes),
-            };
+            _ = try slab.getOrAllocLba(self.allocator, key);
             if (b_rel >= hot_start_rel) {
-                const may_reuse_slot = slab.planner.free_list.items.len == 0;
                 const inst = try slab.planner.installWarmupBlock(key);
-                if (may_reuse_slot and !synced_gpu and mlx.streamIsGpu(s)) {
+                // If installing this hot block evicted an older LIVE DIRTY slot, capture its bytes
+                // from `slab` BEFORE overwriting `inst.slot_idx`!
+                if (inst.evicted_key) |ev_key| {
+                    if (slab.slot_dirty[inst.slot_idx] and self.isLiveDirtyEvictionLocked(slab, ev_key)) {
+                        const ev_lba = try slab.getOrAllocLba(self.allocator, ev_key);
+                        try dirty_evict_lbas.append(self.allocator, ev_lba);
+                        const old_len = dirty_evict_bytes.items.len;
+                        try dirty_evict_bytes.resize(self.allocator, old_len + disk_blk_bytes);
+                        slab.packSlotToFlat(inst.slot_idx, dirty_evict_bytes.items[old_len .. old_len + disk_blk_bytes]);
+                    }
+                }
+                if (inst.reused_slot and !synced_gpu and mlx.streamIsGpu(s)) {
                     _ = mlx.mlx_synchronize(s);
                     synced_gpu = true;
                 }
                 slab.writeSlotFromHostSpan(inst.slot_idx, k_raw, v_raw, span_tokens, b_rel);
+                slab.slot_dirty[inst.slot_idx] = true;
                 if (meta.all_resident) {
                     meta.host_lut.items[logical_bid] = @intCast(inst.slot_idx);
                     meta.lut_dirty = true;
@@ -874,6 +1079,7 @@ pub const MFlashKvPager = struct {
                         synced_gpu = true;
                     }
                     slab.writeSlotFromHostSpan(existing_slot, k_raw, v_raw, span_tokens, b_rel);
+                    slab.slot_dirty[existing_slot] = false;
                 }
             }
         }
@@ -887,23 +1093,78 @@ pub const MFlashKvPager = struct {
         meta.dtype = geom.dtype;
 
         self.reconcileResidencyAfterEvictionsLocked(slab);
+        self.refreshPlannerResidencyLocked(slab);
 
-        // Small decode-time hot spills (1-4 blocks) overlap NVMe writeback asynchronously with GPU compute.
-        var wave = try self.pool.submitStriped(reqs, .write);
-        if (install_hot and n_blocks <= 4) {
-            self.pending_write = .{
-                .wave = wave,
-                .buf = buf,
-                .requests = reqs,
-                .results = results,
-            };
-            buf_owned = false;
-            reqs_owned = false;
-            results_owned = false;
-        } else {
-            wave.finish(results);
-            for (results) |st| {
-                if (st.code != .success) return error.WriteFailed;
+        const n_dirty_wb = dirty_evict_lbas.items.len;
+        const total_write_blocks = n_cold + n_dirty_wb;
+        if (total_write_blocks > 0) {
+            const buf = try self.allocator.alignedAlloc(u8, .fromByteUnits(BLOCK_BYTES), total_write_blocks * disk_blk_bytes);
+            var buf_owned = true;
+            defer if (buf_owned) self.allocator.free(buf);
+            const reqs = try self.allocator.alloc(mflash_io.IoRequest, total_write_blocks);
+            var reqs_owned = true;
+            defer if (reqs_owned) self.allocator.free(reqs);
+            const results = try self.allocator.alloc(mflash_io.IoStatus, total_write_blocks);
+            var results_owned = true;
+            defer if (results_owned) self.allocator.free(results);
+
+            for (0..n_cold) |b_rel| {
+                const logical_bid: u32 = first_block + @as(u32, @intCast(b_rel));
+                const key: BlockKey = .{
+                    .history_id = history_id,
+                    .layer = layer,
+                    .block_id = logical_bid,
+                    .generation = cur_gen,
+                };
+                const lba = slab.lookupLba(key) orelse return error.BlockNotSpilled;
+                const blk_flat = buf[b_rel * disk_blk_bytes .. (b_rel + 1) * disk_blk_bytes];
+                @memset(blk_flat, 0);
+                for (0..geom.h_kv) |h| {
+                    const k_src_off = (h * span_tokens + b_rel * block_tokens) * k_row_bytes;
+                    const k_dst_off = h * k_head_bytes;
+                    @memcpy(blk_flat[k_dst_off .. k_dst_off + k_head_bytes], k_raw[k_src_off .. k_src_off + k_head_bytes]);
+
+                    const v_src_off = (h * span_tokens + b_rel * block_tokens) * v_row_bytes;
+                    const v_dst_off = k_blk_bytes + h * v_head_bytes;
+                    @memcpy(blk_flat[v_dst_off .. v_dst_off + v_head_bytes], v_raw[v_src_off .. v_src_off + v_head_bytes]);
+                }
+                reqs[b_rel] = .{
+                    .block_id = lba,
+                    .address = blk_flat.ptr,
+                    .len = @intCast(disk_blk_bytes),
+                };
+            }
+            for (0..n_dirty_wb) |di| {
+                const dst_i = n_cold + di;
+                const dst = buf[dst_i * disk_blk_bytes .. (dst_i + 1) * disk_blk_bytes];
+                const src = dirty_evict_bytes.items[di * disk_blk_bytes .. (di + 1) * disk_blk_bytes];
+                @memcpy(dst, src);
+                reqs[dst_i] = .{
+                    .block_id = dirty_evict_lbas.items[di],
+                    .address = dst.ptr,
+                    .len = @intCast(disk_blk_bytes),
+                };
+            }
+
+            var wave = try self.pool.submitStriped(reqs, .write);
+            self.counters.ssd_writes += @as(u64, total_write_blocks) * @as(u64, ppb);
+            self.counters.lazy_writebacks += n_dirty_wb;
+            // Overlap small write waves (e.g. decode-time dirty writebacks) asynchronously with GPU compute.
+            if (n_cold == 0 or total_write_blocks <= 32) {
+                self.pending_write = .{
+                    .wave = wave,
+                    .buf = buf,
+                    .requests = reqs,
+                    .results = results,
+                };
+                buf_owned = false;
+                reqs_owned = false;
+                results_owned = false;
+            } else {
+                wave.finish(results);
+                for (results) |st| {
+                    if (st.code != .success) return error.WriteFailed;
+                }
             }
         }
 
@@ -947,46 +1208,71 @@ pub const MFlashKvPager = struct {
         layer: u16,
         predicted_block_ids: []const i32,
     ) !bool {
-        self.finishPendingPrefetchLocked(null);
-        self.finishPendingWriteLocked();
-
         const slab = if (self.gpu_slab) |*sl| sl else return false;
         const meta = self.layers.get(.{ .history_id = history_id, .layer = layer }) orelse return false;
         if (meta.all_resident or meta.spilled_blocks == 0 or slab.block_cap == 0) return false;
 
-        var valid_ids: std.ArrayList(u32) = .empty;
-        defer valid_ids.deinit(self.allocator);
+        // Zero-alloc fast check: if EVERY valid predicted block is already resident in `gpu_slab`,
+        // skip draining `pending_write`, skip `planLayer`, and skip `pending_spec` completely!
+        const cur_gen = slab.planner.currentGeneration(history_id);
+        var has_cold_miss = false;
+        var valid_count: usize = 0;
         for (predicted_block_ids) |raw_bid| {
             if (raw_bid < 0) continue;
             const bid: u32 = @intCast(raw_bid);
             if (bid >= meta.spilled_blocks) continue;
-            if (valid_ids.items.len >= slab.block_cap) break;
-            const probe_key: BlockKey = .{ .history_id = history_id, .layer = layer, .block_id = bid };
+            if (valid_count >= slab.block_cap) break;
+            const probe_key: BlockKey = .{
+                .history_id = history_id,
+                .layer = layer,
+                .block_id = bid,
+                .generation = cur_gen,
+            };
             if (slab.lookupLba(probe_key) == null) continue;
-            try valid_ids.append(self.allocator, bid);
+            valid_count += 1;
+            if (slab.planner.map.get(probe_key)) |slot_idx| {
+                const m = &slab.planner.meta[slot_idx];
+                if (m.occupied and std.meta.eql(m.key, probe_key)) continue;
+            }
+            has_cold_miss = true;
         }
-        if (valid_ids.items.len == 0) return false;
+        if (valid_count == 0 or !has_cold_miss) return false;
 
-        const asks = try self.allocator.alloc(BlockAsk, valid_ids.items.len);
-        defer self.allocator.free(asks);
-        for (valid_ids.items, 0..) |bid, bi| {
-            const key: BlockKey = .{ .history_id = history_id, .layer = layer, .block_id = bid };
-            const lba = slab.lookupLba(key) orelse return false;
-            asks[bi] = .{ .key = key, .ssd_block_id = lba };
+        _ = self.finishPendingPrefetchLocked(null);
+        self.finishPendingWriteLocked();
+
+        self.scratch_asks.clearRetainingCapacity();
+        try self.scratch_asks.ensureTotalCapacity(self.allocator, valid_count);
+        for (predicted_block_ids) |raw_bid| {
+            if (raw_bid < 0) continue;
+            const bid: u32 = @intCast(raw_bid);
+            if (bid >= meta.spilled_blocks) continue;
+            if (self.scratch_asks.items.len >= slab.block_cap) break;
+            const key: BlockKey = .{
+                .history_id = history_id,
+                .layer = layer,
+                .block_id = bid,
+                .generation = cur_gen,
+            };
+            const lba = slab.lookupLba(key) orelse continue;
+            self.scratch_asks.appendAssumeCapacity(.{ .key = key, .ssd_block_id = lba });
         }
+        if (self.scratch_asks.items.len == 0) return false;
 
-        var plan = try slab.planner.planLayer(asks);
+        var plan = try slab.planner.planLayer(self.scratch_asks.items);
         errdefer plan.deinit(self.allocator);
         self.reconcileResidencyAfterEvictionsLocked(slab);
 
         if (plan.misses.len == 0) {
-            self.pending_spec = .{
-                .history_id = history_id,
-                .layer = layer,
-                .plan = plan,
-            };
-            self.counters.spec_prefetch_submitted += 1;
-            return true;
+            plan.deinit(self.allocator);
+            return false;
+        }
+
+        // Flush any dirty evicted victims to NVMe BEFORE submitting the speculative NVMe read wave.
+        var dirty_wb = try self.captureDirtyEvictionsFromMissesLocked(slab, plan.misses);
+        errdefer dirty_wb.deinit(self.allocator);
+        if (dirty_wb.n_blocks > 0) {
+            try self.submitDirtyWritebackLocked(slab, &dirty_wb, true);
         }
 
         const scratch = try self.allocator.alignedAlloc(u8, .fromByteUnits(BLOCK_BYTES), plan.misses.len * slab.disk_blk_bytes);
@@ -1022,10 +1308,12 @@ pub const MFlashKvPager = struct {
     pub fn cancelOrFinishPrefetch(self: *MFlashKvPager) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.finishPendingPrefetchLocked(null);
+        _ = self.finishPendingPrefetchLocked(null);
     }
 
-    fn finishPendingPrefetchLocked(self: *MFlashKvPager, s_opt: ?mlx.mlx_stream) void {
+    /// Returns `true` if the GPU stream was synchronized while unpacking prefetched slots.
+    fn finishPendingPrefetchLocked(self: *MFlashKvPager, s_opt: ?mlx.mlx_stream) bool {
+        var synced_gpu = false;
         if (self.pending_spec) |*spec| {
             var io_errors: u32 = 0;
             if (spec.wave) |*w| {
@@ -1039,14 +1327,27 @@ pub const MFlashKvPager = struct {
                 const miss_cnt = spec.plan.misses.len;
                 self.counters.ssd_reads += @as(u64, miss_cnt) * @as(u64, slab.ppb);
                 if (io_errors == 0 and miss_cnt > 0) {
-                    const sync_s = s_opt orelse self.last_gpu_stream;
-                    if (sync_s) |s| {
-                        if (mlx.streamIsGpu(s)) _ = mlx.mlx_synchronize(s);
+                    var need_sync = false;
+                    for (spec.plan.misses) |miss| {
+                        if (miss.reused_slot) {
+                            need_sync = true;
+                            break;
+                        }
+                    }
+                    if (need_sync) {
+                        const sync_s = s_opt orelse self.last_gpu_stream;
+                        if (sync_s) |s| {
+                            if (mlx.streamIsGpu(s)) {
+                                _ = mlx.mlx_synchronize(s);
+                                synced_gpu = true;
+                            }
+                        }
                     }
                     const gen = slab.planner.currentGeneration(spec.history_id);
                     for (spec.plan.misses, 0..) |miss, i| {
                         const blk_slice = spec.scratch[i * slab.disk_blk_bytes .. (i + 1) * slab.disk_blk_bytes];
                         slab.unpackDiskBlockIntoSlot(miss.slot_idx, blk_slice);
+                        slab.slot_dirty[miss.slot_idx] = false;
                         const lk: BlockKey = .{
                             .history_id = spec.history_id,
                             .layer = spec.layer,
@@ -1060,6 +1361,7 @@ pub const MFlashKvPager = struct {
             spec.deinit(self.allocator);
             self.pending_spec = null;
         }
+        return synced_gpu;
     }
 
     /// Resolve `block_ids` through `CachePlanner` (RAM slab hits + NVMe cold-miss fetches),
@@ -1092,7 +1394,7 @@ pub const MFlashKvPager = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        self.finishPendingPrefetchLocked(s);
+        var synced_gpu = self.finishPendingPrefetchLocked(s);
         self.finishPendingWriteLocked();
 
         const slab = if (self.gpu_slab) |*sl| sl else return error.LayerNotSpilled;
@@ -1167,8 +1469,10 @@ pub const MFlashKvPager = struct {
             var plan = try slab.planner.planLayer(asks);
             defer plan.deinit(self.allocator);
             self.reconcileResidencyAfterEvictionsLocked(slab);
-            try self.fetchPlanMissesIntoSlabLocked(slab, plan.misses, s);
-
+            var dirty_wb = try self.captureDirtyEvictionsFromMissesLocked(slab, plan.misses);
+            errdefer dirty_wb.deinit(self.allocator);
+            try self.fetchPlanMissesIntoSlabLocked(slab, plan.misses, s, &synced_gpu);
+            try self.submitDirtyWritebackLocked(slab, &dirty_wb, false);
             miss_blocks.clearRetainingCapacity();
             for (plan.misses) |miss| try miss_blocks.put(self.allocator, miss.key.block_id, {});
 
@@ -1196,6 +1500,7 @@ pub const MFlashKvPager = struct {
         }
 
         self.clearWarmSpecForLayerLocked(history_id, layer);
+        self.counters.fallback_gather_steps += 1;
 
         const k_shape = [_]c_int{ 1, @intCast(h_kv), @intCast(sel_tokens), @intCast(head_dim) };
         const v_shape = [_]c_int{ 1, @intCast(h_kv), @intCast(sel_tokens), @intCast(v_head_dim) };
@@ -1228,55 +1533,86 @@ pub const MFlashKvPager = struct {
     }
 
     /// Fetch ONLY `misses` from NVMe via `IoPool` and unpack ONLY those blocks straight into `slab`.
-    /// Zero bytes copied and zero GPU syncs when `misses.len == 0` (warm RAM slab hit).
+    /// Zero bytes copied and zero GPU syncs when `misses.len == 0` (warm RAM slab hit) or when
+    /// every miss claimed a fresh never-read free slot.
     fn fetchPlanMissesIntoSlabLocked(
         self: *MFlashKvPager,
         slab: *GpuBlockSlab,
         misses: []const mflash_planner.Miss,
         s: mlx.mlx_stream,
+        synced_gpu: *bool,
     ) !void {
         if (misses.len == 0) return;
         const scratch = try slab.ensureScratch(self.allocator, misses.len * slab.disk_blk_bytes);
-        const reqs = try self.allocator.alloc(mflash_io.IoRequest, misses.len);
-        defer self.allocator.free(reqs);
-        const results = try self.allocator.alloc(mflash_io.IoStatus, misses.len);
-        defer self.allocator.free(results);
 
-        for (misses, 0..) |miss, i| {
-            reqs[i] = .{
-                .block_id = miss.ssd_block_id,
+        // Coalesce consecutive misses with contiguous SSD LBAs (up to 16 blocks / 128 KiB per extent)
+        // directly into `scratch` — 2x-4x fewer direct F_NOCACHE pread syscalls on sorted QSA picks.
+        var stack_reqs: [64]mflash_io.IoRequest = undefined;
+        var stack_res: [64]mflash_io.IoStatus = undefined;
+        const reqs: []mflash_io.IoRequest = if (misses.len <= stack_reqs.len)
+            stack_reqs[0..misses.len]
+        else
+            try self.allocator.alloc(mflash_io.IoRequest, misses.len);
+        defer if (misses.len > stack_reqs.len) self.allocator.free(reqs);
+        const results: []mflash_io.IoStatus = if (misses.len <= stack_res.len)
+            stack_res[0..misses.len]
+        else
+            try self.allocator.alloc(mflash_io.IoStatus, misses.len);
+        defer if (misses.len > stack_res.len) self.allocator.free(results);
+
+        const MAX_RUN_BLOCKS: usize = 16;
+        var need_sync = false;
+        var n_extents: usize = 0;
+        var i: usize = 0;
+        while (i < misses.len) {
+            if (misses[i].reused_slot) need_sync = true;
+            const start_lba = misses[i].ssd_block_id;
+            var run_blocks: usize = 1;
+            while (i + run_blocks < misses.len and run_blocks < MAX_RUN_BLOCKS) {
+                const next_m = misses[i + run_blocks];
+                if (next_m.ssd_block_id != start_lba + @as(u64, run_blocks) * @as(u64, slab.ppb)) break;
+                if (next_m.reused_slot) need_sync = true;
+                run_blocks += 1;
+            }
+            reqs[n_extents] = .{
+                .block_id = start_lba,
                 .address = scratch[i * slab.disk_blk_bytes ..].ptr,
-                .len = @intCast(slab.disk_blk_bytes),
+                .len = @intCast(run_blocks * slab.disk_blk_bytes),
             };
+            n_extents += 1;
+            i += run_blocks;
         }
 
-        var wave = try self.pool.submitStriped(reqs, .read);
-        wave.finish(results);
+        try self.pool.readSync(reqs[0..n_extents], results[0..n_extents]);
         self.counters.ssd_reads += @as(u64, misses.len) * @as(u64, slab.ppb);
-        for (results) |st| {
+        for (results[0..n_extents]) |st| {
             if (st.code != .success) return error.NvmeReadFailed;
         }
 
         // Guarantee any prior GPU reader of evicted slots finished before overwriting unified memory.
-        if (mlx.streamIsGpu(s)) _ = mlx.mlx_synchronize(s);
-        for (misses, 0..) |miss, i| {
-            const blk_slice = scratch[i * slab.disk_blk_bytes .. (i + 1) * slab.disk_blk_bytes];
+        if (need_sync and !synced_gpu.* and mlx.streamIsGpu(s)) {
+            _ = mlx.mlx_synchronize(s);
+            synced_gpu.* = true;
+        }
+        for (misses, 0..) |miss, mi| {
+            const blk_slice = scratch[mi * slab.disk_blk_bytes .. (mi + 1) * slab.disk_blk_bytes];
             slab.unpackDiskBlockIntoSlot(miss.slot_idx, blk_slice);
+            slab.slot_dirty[miss.slot_idx] = false;
         }
     }
 
-    /// Optimization #2: Zero-sync GPU-LUT fast path when all spilled blocks of `(history_id, layer)`
-    /// reside in `gpu_slab`. Remaps `blocks` -> `slot_ids` asynchronously on GPU and dispatches
-    /// `sparse_decode.attendSplitTail` directly — zero `mlx_array_eval(blocks)` and zero KV copies!
+    /// Optimization #2: Zero-sync fused 2-dispatch GPU-LUT fast path when all spilled blocks of
+    /// `(history_id, layer)` reside in `gpu_slab`. Maps `blocks` -> `slab` slots (and any unspilled
+    /// decode blocks + incomplete tail in `recent_k`/`recent_v`) inside `attendPaged` with ZERO
+    /// `mlx_array_eval(blocks)`, ZERO `clip`/`take_axis`/`concat`, and ZERO KV copies.
     fn tryAttendResidentGpuLut(
         self: *MFlashKvPager,
         history_id: u32,
         layer: u16,
         q: mlx.mlx_array,
         blocks: mlx.mlx_array,
-        tail_k: ?mlx.mlx_array,
-        tail_v: ?mlx.mlx_array,
-        nb: u32,
+        recent_k: ?mlx.mlx_array,
+        recent_v: ?mlx.mlx_array,
         kb: usize,
         ratio: c_int,
         attn_scale: f32,
@@ -1286,31 +1622,24 @@ pub const MFlashKvPager = struct {
         defer self.mutex.unlock(self.io);
 
         const slab = if (self.gpu_slab) |*sl| sl else return null;
-        if (nb < kb or !canUseDirectSlabKernel(q, slab.geom, kb, s)) return null;
+        if (!canUseDirectSlabKernel(q, slab.geom, kb, s)) return null;
         const meta = self.layers.getPtr(.{ .history_id = history_id, .layer = layer }) orelse return null;
-        if (!meta.all_resident or meta.spilled_blocks < nb or meta.host_lut.items.len < nb) return null;
+        const spilled = meta.spilled_blocks;
+        if (!meta.all_resident or spilled < 8 or meta.host_lut.items.len < spilled) return null;
 
-        const gpu_lut = try meta.ensureGpuLut(nb);
-        const lo = mlx.mlx_array_new_int(0);
-        defer _ = mlx.mlx_array_free(lo);
-        const hi = mlx.mlx_array_new_int(@intCast(nb - 1));
-        defer _ = mlx.mlx_array_free(hi);
-        var safe_b = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(safe_b);
-        try mlx.check(mlx.mlx_clip(&safe_b, blocks, lo, hi, s));
-        var slot_ids = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(slot_ids);
-        try mlx.check(mlx.mlx_take_axis(&slot_ids, gpu_lut, safe_b, 0, s));
+        const lut_was_dirty = meta.lut_dirty or meta.gpu_lut.ctx == null or mlx.getShape(meta.gpu_lut)[0] != @as(c_int, @intCast(spilled));
+        const gpu_lut = try meta.ensureGpuLut(spilled);
+        if (lut_was_dirty) self.counters.lut_rebuilds += 1;
 
-        const out = (try sparse_decode.attendSplitTail(s, q, slab.k, slab.v, slot_ids, tail_k, tail_v, ratio, attn_scale)) orelse return null;
+        const out = (try sparse_decode.attendPaged(s, q, slab.k, slab.v, blocks, gpu_lut, recent_k, recent_v, ratio, attn_scale)) orelse return null;
         self.counters.hits += kb;
         self.counters.gpu_lut_steps += 1;
         return out;
     }
 
-    /// Optimization #1: Zero-copy `gpu_slab` + CPU `CachePlanner` miss-delta path.
-    /// Resolves `block_ids` through global LRU, reads ONLY cold NVMe misses into `gpu_slab`,
-    /// and feeds the tiny `[1, 1, n_sel]` `int32` `slot_ids` table straight to `attendSplitTail`.
+    /// Optimization #1: Zero-copy `gpu_slab` + CPU `CachePlanner` miss-delta path with fused
+    /// 2-dispatch `attendPaged`, reusable scratch buffers, async dirty writeback, and automatic
+    /// cross-layer speculative NVMe prefetch.
     fn tryAttendDirectSlab(
         self: *MFlashKvPager,
         history_id: u32,
@@ -1318,9 +1647,10 @@ pub const MFlashKvPager = struct {
         next_prefetch_layer: ?u16,
         q: mlx.mlx_array,
         block_ids: []const i32,
+        nb_total: u32,
         geom: BlockGeometry,
-        tail_k: ?mlx.mlx_array,
-        tail_v: ?mlx.mlx_array,
+        recent_k: ?mlx.mlx_array,
+        recent_v: ?mlx.mlx_array,
         ratio: c_int,
         attn_scale: f32,
         s: mlx.mlx_stream,
@@ -1331,55 +1661,72 @@ pub const MFlashKvPager = struct {
         const slab = if (self.gpu_slab) |*sl| sl else return null;
         if (!slab.matchesGeom(geom)) return null;
         const meta = self.layers.getPtr(.{ .history_id = history_id, .layer = layer }) orelse return null;
+        const spilled = meta.spilled_blocks;
+        const cur_gen = slab.planner.currentGeneration(history_id);
 
-        // Count valid blocks first to confirm eligibility before mutating planner state.
-        var valid_ids: std.ArrayList(u32) = .empty;
-        defer valid_ids.deinit(self.allocator);
-        try valid_ids.ensureTotalCapacity(self.allocator, block_ids.len);
+        // Partition selected blocks into spilled (`bid < spilled`, planned in `gpu_slab`) and
+        // unspilled recent blocks (`spilled <= bid < nb_total`, read directly from `recent_k`/`recent_v`).
+        self.scratch_asks.clearRetainingCapacity();
+        self.scratch_valid_ids.clearRetainingCapacity();
+        self.scratch_sel_map.clearRetainingCapacity();
+        try self.scratch_asks.ensureTotalCapacity(self.allocator, block_ids.len);
+        try self.scratch_valid_ids.ensureTotalCapacity(self.allocator, block_ids.len);
+        try self.scratch_sel_map.ensureTotalCapacity(self.allocator, block_ids.len);
+
         for (block_ids) |raw_bid| {
             if (raw_bid < 0) continue;
             const bid: u32 = @intCast(raw_bid);
-            if (bid >= meta.spilled_blocks) continue;
-            valid_ids.appendAssumeCapacity(bid);
+            if (bid < spilled) {
+                const key: BlockKey = .{
+                    .history_id = history_id,
+                    .layer = layer,
+                    .block_id = bid,
+                    .generation = cur_gen,
+                };
+                const lba = slab.lookupLba(key) orelse return error.BlockNotSpilled;
+                const ask_idx: i32 = @intCast(self.scratch_asks.items.len);
+                self.scratch_asks.appendAssumeCapacity(.{ .key = key, .ssd_block_id = lba });
+                self.scratch_valid_ids.appendAssumeCapacity(bid);
+                self.scratch_sel_map.appendAssumeCapacity(ask_idx);
+            } else if (bid < nb_total and recent_k != null) {
+                // Negative encoding `-(recent_block + 1)` consumed directly by `attendPaged`.
+                const r_blk: i32 = @intCast(bid - spilled);
+                self.scratch_sel_map.appendAssumeCapacity(-(r_blk + 1));
+            }
         }
-        const n_sel = valid_ids.items.len;
-        if (n_sel > slab.block_cap or !canUseDirectSlabKernel(q, slab.geom, n_sel, s)) return null;
+        const n_sel = self.scratch_sel_map.items.len;
+        const n_spilled_sel = self.scratch_asks.items.len;
+        if (n_spilled_sel > slab.block_cap or !canUseDirectSlabKernel(q, slab.geom, n_sel, s)) return null;
 
         // Drain any in-flight speculative prefetch & pending NVMe write before demand planning.
-        self.finishPendingPrefetchLocked(s);
+        var synced_gpu = self.finishPendingPrefetchLocked(s);
         self.finishPendingWriteLocked();
 
         meta.last_selected.clearRetainingCapacity();
-        try meta.last_selected.ensureTotalCapacity(self.allocator, n_sel);
-        for (valid_ids.items) |bid| meta.last_selected.appendAssumeCapacity(@intCast(bid));
+        try meta.last_selected.ensureTotalCapacity(self.allocator, n_spilled_sel);
+        for (self.scratch_valid_ids.items) |bid| meta.last_selected.appendAssumeCapacity(@intCast(bid));
 
-        const asks = try self.allocator.alloc(BlockAsk, n_sel);
-        defer self.allocator.free(asks);
-        for (valid_ids.items, 0..) |bid, bi| {
-            const key: BlockKey = .{ .history_id = history_id, .layer = layer, .block_id = bid };
-            const lba = slab.lookupLba(key) orelse return error.BlockNotSpilled;
-            asks[bi] = .{ .key = key, .ssd_block_id = lba };
-        }
+        var stack_slots: [2048]i32 = undefined;
+        const slot_buf: []i32 = if (n_sel <= stack_slots.len)
+            stack_slots[0..n_sel]
+        else
+            try self.allocator.alloc(i32, n_sel);
+        defer if (n_sel > stack_slots.len) self.allocator.free(slot_buf);
 
-        var plan = try slab.planner.planLayer(asks);
-        defer plan.deinit(self.allocator);
-        self.reconcileResidencyAfterEvictionsLocked(slab);
-        try self.fetchPlanMissesIntoSlabLocked(slab, plan.misses, s);
+        if (n_spilled_sel > 0) {
+            var plan = try slab.planner.planLayer(self.scratch_asks.items);
+            defer plan.deinit(self.allocator);
+            self.reconcileResidencyAfterEvictionsLocked(slab);
+            var dirty_wb = try self.captureDirtyEvictionsFromMissesLocked(slab, plan.misses);
+            errdefer dirty_wb.deinit(self.allocator);
+            try self.fetchPlanMissesIntoSlabLocked(slab, plan.misses, s, &synced_gpu);
+            try self.submitDirtyWritebackLocked(slab, &dirty_wb, false);
 
-        // Tally hits / misses / speculative prefetch hits cleanly (exact parity with gatherSelectedBlocks).
-        const cur_gen = slab.planner.currentGeneration(history_id);
-        var miss_set: std.AutoHashMapUnmanaged(u32, void) = .{};
-        defer miss_set.deinit(self.allocator);
-        for (plan.misses) |miss| try miss_set.put(self.allocator, miss.key.block_id, {});
-        var counted: std.AutoHashMapUnmanaged(u32, void) = .{};
-        defer counted.deinit(self.allocator);
-        for (valid_ids.items) |bid| {
-            const seen_gop = try counted.getOrPut(self.allocator, bid);
-            if (!seen_gop.found_existing) {
-                if (miss_set.contains(bid)) {
-                    self.counters.misses += 1;
-                } else {
-                    self.counters.hits += 1;
+            // Zero-alloc hit/miss tally directly from `LayerPlan` counts.
+            self.counters.hits += plan.distinct_hits;
+            self.counters.misses += plan.misses.len;
+            if (self.warm_spec_blocks.count() > 0) {
+                for (self.scratch_valid_ids.items) |bid| {
                     const spec_key: BlockKey = .{
                         .history_id = history_id,
                         .layer = layer,
@@ -1390,33 +1737,39 @@ pub const MFlashKvPager = struct {
                         self.counters.spec_prefetch_hits += 1;
                     }
                 }
+                self.clearWarmSpecForLayerLocked(history_id, layer);
             }
-        }
-        self.clearWarmSpecForLayerLocked(history_id, layer);
 
-        var stack_slots: [2048]i32 = undefined;
-        const slot_buf: []i32 = if (n_sel <= stack_slots.len)
-            stack_slots[0..n_sel]
-        else
-            try self.allocator.alloc(i32, n_sel);
-        defer if (n_sel > stack_slots.len) self.allocator.free(slot_buf);
-        for (plan.slots[0..n_sel], 0..) |sl, i| slot_buf[i] = @intCast(sl);
+            for (self.scratch_sel_map.items, 0..) |m_idx, i| {
+                slot_buf[i] = if (m_idx >= 0) @intCast(plan.slots[@intCast(m_idx)]) else m_idx;
+            }
+        } else {
+            for (self.scratch_sel_map.items, 0..) |m_idx, i| slot_buf[i] = m_idx;
+        }
+        self.counters.hits += n_sel - n_spilled_sel;
+        self.counters.direct_slab_steps += 1;
 
         const b_shape = [_]c_int{ 1, 1, @intCast(n_sel) };
         const slot_ids = mlx.mlx_array_new_data(slot_buf.ptr, &b_shape, 3, .int32);
         defer _ = mlx.mlx_array_free(slot_ids);
 
-        const out = (try sparse_decode.attendSplitTail(s, q, slab.k, slab.v, slot_ids, tail_k, tail_v, ratio, attn_scale)) orelse return null;
+        const out = (try sparse_decode.attendPaged(s, q, slab.k, slab.v, slot_ids, null, recent_k, recent_v, ratio, attn_scale)) orelse return null;
 
-        // Kick off non-blocking speculative NVMe prefetch for next full-attention layer.
-        if (next_prefetch_layer) |next_l| {
-            if (self.layers.get(.{ .history_id = history_id, .layer = next_l })) |next_meta| {
-                if (!next_meta.all_resident and next_meta.last_selected.items.len > 0 and next_meta.spilled_blocks > 0) {
-                    const copy = self.allocator.dupe(i32, next_meta.last_selected.items) catch null;
-                    if (copy) |c| {
-                        defer self.allocator.free(c);
-                        _ = self.submitSpeculativePrefetchLocked(history_id, next_l, c) catch false;
-                    }
+        // Kick off non-blocking speculative NVMe prefetch only when requested by the caller.
+        // If the named next layer is already `all_resident`, fall forward to the next paged layer.
+        if (next_prefetch_layer) |cand| {
+            var target_prefetch: ?u16 = null;
+            if (self.layers.get(.{ .history_id = history_id, .layer = cand })) |cand_meta| {
+                if (!cand_meta.all_resident and cand_meta.last_selected.items.len > 0 and cand_meta.spilled_blocks > 0) {
+                    target_prefetch = cand;
+                }
+            }
+            if (target_prefetch == null) {
+                target_prefetch = self.findNextPagedLayerLocked(history_id, layer);
+            }
+            if (target_prefetch) |next_l| {
+                if (self.layers.get(.{ .history_id = history_id, .layer = next_l })) |next_meta| {
+                    _ = self.submitSpeculativePrefetchLocked(history_id, next_l, next_meta.last_selected.items) catch false;
                 }
             }
         }
@@ -1441,6 +1794,15 @@ pub const MFlashKvPager = struct {
         defer self.mutex.unlock(self.io);
         var st = self.counters;
         st.evictions = if (self.gpu_slab) |*slab| slab.planner.stats.evictions else 0;
+        var res_l: u64 = 0;
+        var paged_l: u64 = 0;
+        var it = self.layers.valueIterator();
+        while (it.next()) |m| {
+            if (m.spilled_blocks == 0) continue;
+            if (m.all_resident) res_l += 1 else paged_l += 1;
+        }
+        st.resident_layers = res_l;
+        st.paged_layers = paged_l;
         return st;
     }
 };
@@ -1505,9 +1867,13 @@ pub fn attendCompact(
     return out;
 }
 
-/// Live NVMe-paged native QSA decode arm (`seq_len == 1`, dense KV, exact `qsa_blocks` from Qwen 4's
-/// native QSA indexer). Returns `null` when unsupported (caller keeps stock in-RAM arm).
-pub fn qsaPagedDecode(
+/// Attend one decode query (`q [1, H_q, 1, D]`) over selected logical KV blocks (`blocks [1, 1, kb]` int32)
+/// backed by `MFlashKvPager` (persistent GPU slab + NVMe backing).
+///
+/// Serves BOTH native block-sparse Qwen 4 QSA (`block_tokens = 4`) and universal dense-model MSA2
+/// (`block_tokens = 16`, `gated_attention.zig` / `decoder_attention.zig` / `msa2.zig`).
+/// Returns `null` when unsupported (caller keeps stock in-RAM arm).
+pub fn attendPagedSelection(
     pager: *MFlashKvPager,
     history_id: u32,
     layer: u16,
@@ -1516,14 +1882,14 @@ pub fn qsaPagedDecode(
     k: mlx.mlx_array,
     v: mlx.mlx_array,
     blocks: mlx.mlx_array,
-    ratio: c_int,
+    block_tokens: c_int,
     attn_scale: f32,
     kv_base_tokens: usize,
     spilled_blocks_out: *u32,
     block_tokens_out: *u32,
     s: mlx.mlx_stream,
 ) !?mlx.mlx_array {
-    if (ratio <= 0 or q.ctx == null or k.ctx == null or v.ctx == null or blocks.ctx == null) return null;
+    if (block_tokens <= 0 or q.ctx == null or k.ctx == null or v.ctx == null or blocks.ctx == null) return null;
     if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(blocks) != 3) return null;
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
@@ -1535,7 +1901,7 @@ pub fn qsaPagedDecode(
     if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
     if (mlx.mlx_array_dtype(blocks) != .int32) return null;
 
-    const ratio_u: u32 = @intCast(ratio);
+    const ratio_u: u32 = @intCast(block_tokens);
     const local_kv: usize = @intCast(ks[2]);
     const total_kv: usize = kv_base_tokens + local_kv;
     const nb: u32 = @intCast(total_kv / ratio_u);
@@ -1550,9 +1916,15 @@ pub fn qsaPagedDecode(
     };
 
     const prev_spilled = @min(spilled_blocks_out.*, pager.spilledBlocks(history_id, layer));
-    if (nb > prev_spilled) {
+    const batch_tokens: u32 = @max(pager.decode_spill_batch_tokens, ratio_u);
+    const batch_blocks: u32 = @max(@as(u32, 1), batch_tokens / ratio_u);
+    const need_initial_spill = prev_spilled == 0 and nb > 0;
+    const need_batch_spill = prev_spilled > 0 and nb >= prev_spilled + batch_blocks;
+    if (need_initial_spill or need_batch_spill) {
         const delta = nb - prev_spilled;
-        const install_hot = delta <= 2 or pager.canInstallWithoutEviction(delta, geom);
+        // Keep decode-time incremental batches hot (preserving resident layers & local recency);
+        // bulk prefill spills install hot only when they fit without evicting live resident blocks.
+        const install_hot = (prev_spilled > 0 and delta <= 32) or pager.canInstallWithoutEviction(delta, geom);
         _ = pager.spillCompletedBlocks(
             history_id,
             layer,
@@ -1560,6 +1932,65 @@ pub fn qsaPagedDecode(
             v,
             ratio_u,
             prev_spilled,
+            nb,
+            kv_base_tokens,
+            install_hot,
+            s,
+        ) catch return null;
+        spilled_blocks_out.* = nb;
+        block_tokens_out.* = ratio_u;
+    }
+
+    const spilled_now = @min(spilled_blocks_out.*, pager.spilledBlocks(history_id, layer));
+    const spilled_tok_abs: usize = @as(usize, spilled_now) * @as(usize, ratio_u);
+    if (spilled_tok_abs < kv_base_tokens) return null;
+    const recent_len: usize = total_kv - spilled_tok_abs;
+    var recent_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(recent_k);
+    var recent_v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(recent_v);
+    if (recent_len > 0) {
+        const rel_start: c_int = @intCast(spilled_tok_abs - kv_base_tokens);
+        const rel_end: c_int = @intCast(local_kv);
+        const st = [_]c_int{ 1, 1, 1, 1 };
+        try mlx.check(mlx.mlx_slice(&recent_k, k, &[_]c_int{ 0, 0, rel_start, 0 }, 4, &[_]c_int{ 1, ks[1], rel_end, ks[3] }, 4, &st, 4, s));
+        try mlx.check(mlx.mlx_slice(&recent_v, v, &[_]c_int{ 0, 0, rel_start, 0 }, 4, &[_]c_int{ 1, vs[1], rel_end, vs[3] }, 4, &st, 4, s));
+    }
+    const rk_opt: ?mlx.mlx_array = if (recent_len > 0) recent_k else null;
+    const rv_opt: ?mlx.mlx_array = if (recent_len > 0) recent_v else null;
+    const kb: usize = @intCast(bs[2]);
+
+    // Fast path #2 (Zero-Sync Fused GPU-LUT): all spilled blocks resident in gpu_slab ->
+    // 2 Metal dispatches (1:1 with stock attend), ZERO mlx_array_eval(blocks), ZERO KV copies!
+    if (try pager.tryAttendResidentGpuLut(history_id, layer, q, blocks, rk_opt, rv_opt, kb, block_tokens, attn_scale, s)) |out| {
+        return out;
+    }
+
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
+    try mlx.check(mlx.mlx_array_eval(b_c));
+    const b_ptr = mlx.mlx_array_data_int32(b_c) orelse return null;
+    const block_ids = b_ptr[0..kb];
+
+    // Fast path #1 (Zero-Copy Persistent GPU Slab + Miss-Delta NVMe Fetch):
+    // Fetches ONLY cold NVMe misses into gpu_slab and dispatches fused 2-pass `attendPaged`!
+    if (pager.tryAttendDirectSlab(history_id, layer, next_prefetch_layer, q, block_ids, nb, geom, rk_opt, rv_opt, block_tokens, attn_scale, s) catch null) |out| {
+        return out;
+    }
+
+    // General fallback (non-bf16, head_dim != 256, n_sel < 8, or slab < 1 wave):
+    // Flush any deferred decode blocks first so `gatherSelectedBlocks` covers all `[0 .. nb)`.
+    if (nb > spilled_now) {
+        const delta = nb - spilled_now;
+        const install_hot = (spilled_now > 0 and delta <= 32) or pager.canInstallWithoutEviction(delta, geom);
+        _ = pager.spillCompletedBlocks(
+            history_id,
+            layer,
+            k,
+            v,
+            ratio_u,
+            spilled_now,
             nb,
             kv_base_tokens,
             install_hot,
@@ -1584,28 +2015,7 @@ pub fn qsaPagedDecode(
     }
     const tk_opt: ?mlx.mlx_array = if (tail_len > 0) tail_k else null;
     const tv_opt: ?mlx.mlx_array = if (tail_len > 0) tail_v else null;
-    const kb: usize = @intCast(bs[2]);
 
-    // Fast path #2 (Zero-Sync GPU-LUT): all spilled blocks resident in gpu_slab ->
-    // ZERO mlx_array_eval(blocks), ZERO CPU copies, 100% async GPU pipeline!
-    if (try pager.tryAttendResidentGpuLut(history_id, layer, q, blocks, tk_opt, tv_opt, nb, kb, ratio, attn_scale, s)) |out| {
-        return out;
-    }
-
-    var b_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(b_c);
-    try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
-    try mlx.check(mlx.mlx_array_eval(b_c));
-    const b_ptr = mlx.mlx_array_data_int32(b_c) orelse return null;
-    const block_ids = b_ptr[0..kb];
-
-    // Fast path #1 (Zero-Copy Persistent GPU Slab + Miss-Delta NVMe Fetch):
-    // Fetches ONLY cold NVMe misses into gpu_slab and passes 2 KiB slot_ids straight to attendSplitTail!
-    if (pager.tryAttendDirectSlab(history_id, layer, next_prefetch_layer, q, block_ids, geom, tk_opt, tv_opt, ratio, attn_scale, s) catch null) |out| {
-        return out;
-    }
-
-    // General fallback (non-bf16, head_dim != 256, n_sel < 8, or slab < 1 wave): compact gather + SDPA.
     var gathered = pager.gatherSelectedBlocks(
         history_id,
         layer,
@@ -1625,7 +2035,43 @@ pub fn qsaPagedDecode(
         _ = pager.submitSpeculativePrefetchFromHistory(history_id, next_l) catch false;
     }
 
-    return try attendCompact(s, pager.allocator, q, &gathered, ratio, attn_scale);
+    return try attendCompact(s, pager.allocator, q, &gathered, block_tokens, attn_scale);
+}
+
+/// Live NVMe-paged native QSA decode arm (`seq_len == 1`, dense KV, exact `qsa_blocks` from Qwen 4's
+/// native QSA indexer). Forwarding wrapper around `attendPagedSelection`.
+pub fn qsaPagedDecode(
+    pager: *MFlashKvPager,
+    history_id: u32,
+    layer: u16,
+    next_prefetch_layer: ?u16,
+    q: mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    blocks: mlx.mlx_array,
+    ratio: c_int,
+    attn_scale: f32,
+    kv_base_tokens: usize,
+    spilled_blocks_out: *u32,
+    block_tokens_out: *u32,
+    s: mlx.mlx_stream,
+) !?mlx.mlx_array {
+    return attendPagedSelection(
+        pager,
+        history_id,
+        layer,
+        next_prefetch_layer,
+        q,
+        k,
+        v,
+        blocks,
+        ratio,
+        attn_scale,
+        kv_base_tokens,
+        spilled_blocks_out,
+        block_tokens_out,
+        s,
+    );
 }
 
 // ── Process-global lazy shared pager (only allocated when --mflash-kv-ram > 0) ──
@@ -1679,6 +2125,16 @@ pub fn globalPager() ?*MFlashKvPager {
     return p;
 }
 
+/// Snapshot live stats from the process-global active-KV pager if initialized (`null` when off).
+pub fn activeGlobalStats() ?PagerStats {
+    const st = shared_state.get();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    st.mutex.lockUncancelable(io);
+    defer st.mutex.unlock(io);
+    const p = st.pager orelse return null;
+    return p.stats();
+}
+
 /// Tear down the process-global pager (if initialized) and unlink its backing file.
 pub fn shutdownGlobal() void {
     const st = shared_state.get();
@@ -1686,6 +2142,28 @@ pub fn shutdownGlobal() void {
     st.mutex.lockUncancelable(io);
     defer st.mutex.unlock(io);
     if (st.pager) |p| {
+        const ps = p.stats();
+        log.info(
+            "[mflash-kv] summary: lut_steps={d} slab_steps={d} fallback_steps={d} hits={d} misses={d} hit_rate={d:.1}% ssd_reads={d} ssd_writes={d} lazy_wb={d} evictions={d} spec_sub={d} spec_hits={d} spilled={d} lut_rebuilds={d} res_layers={d} paged_layers={d}\n",
+            .{
+                ps.gpu_lut_steps,
+                ps.direct_slab_steps,
+                ps.fallback_gather_steps,
+                ps.hits,
+                ps.misses,
+                ps.hitRate() * 100.0,
+                ps.ssd_reads,
+                ps.ssd_writes,
+                ps.lazy_writebacks,
+                ps.evictions,
+                ps.spec_prefetch_submitted,
+                ps.spec_prefetch_hits,
+                ps.blocks_spilled,
+                ps.lut_rebuilds,
+                ps.resident_layers,
+                ps.paged_layers,
+            },
+        );
         p.deinit();
         std.heap.page_allocator.destroy(p);
         st.pager = null;
@@ -2326,6 +2804,7 @@ test "MFlashKvPager: 10-layer lazy decode pipeline under 64MB-ratio pressure (ev
     {
         var pager = try MFlashKvPager.init(a, testing.io, dir, 180 * BLOCK_BYTES, 8);
         defer pager.deinit();
+        pager.decode_spill_batch_tokens = 8; // Exercise both deferred unspilled blocks and batched decode spills across 16 steps
 
         var rng = std.Random.DefaultPrng.init(0x64BB_1A2E);
         const rnd = rng.random();
@@ -2411,13 +2890,327 @@ test "MFlashKvPager: 10-layer lazy decode pipeline under 64MB-ratio pressure (ev
         }
 
         const st = pager.stats();
-        std.debug.print("[mflash-pager 10L-lazy] hits={d} misses={d} ssd_reads={d} evictions={d} spec_sub={d} spec_hits={d}\n", .{
-            st.hits, st.misses, st.ssd_reads, st.evictions, st.spec_prefetch_submitted, st.spec_prefetch_hits,
+        std.debug.print("[mflash-pager 10L-lazy] hits={d} misses={d} ssd_reads={d} ssd_writes={d} lazy_wb={d} evictions={d} spec_sub={d} spec_hits={d}\n", .{
+            st.hits, st.misses, st.ssd_reads, st.ssd_writes, st.lazy_writebacks, st.evictions, st.spec_prefetch_submitted, st.spec_prefetch_hits,
         });
         try testing.expect(st.evictions > 0);
         try testing.expect(st.ssd_reads > 0);
+        try testing.expect(st.lazy_writebacks > 0);
         try testing.expect(st.spec_prefetch_hits > 0);
+        try testing.expectEqual(@as(u64, 0), st.fallback_gather_steps);
         pager.invalidateHistory(hist);
+    }
+    try testing.expectEqual(live_before, ops.liveForTest());
+}
+
+test "MFlashKvPager: deferred hot-block install, residency growth across 64-tok boundary, lazy eviction writeback, and two-tier 256MB-ratio residency" {
+    if (!parity.mlxDeviceUsable()) return;
+    const live_before = ops.liveForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const dir = path_buf[0..dir_len];
+
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const h_q: usize = 16;
+    const h_kv: usize = 2;
+    const d: usize = 256;
+    const ratio: u32 = 4;
+    const init_nb: usize = 32; // 128 tokens
+    const grow_tokens: usize = 70; // Crosses DEFAULT_DECODE_SPILL_BATCH_TOKENS (64) -> +16 blocks spilled once!
+    const max_kv: usize = init_nb * ratio + grow_tokens;
+    const kb: usize = 16;
+    const scale: f32 = 1.0 / 16.0;
+
+    // Part 1: 4 layers x 32 init blocks = 128 blocks; 104-block slab (208 pages) mimics 256MB ratio:
+    //   - Layers 0 & 1 (64 blocks + decode growth -> ~96 blocks? No, 32*2=64 blocks, leaving 40 slack slots!)
+    //   - Layers 2 & 3 (64 blocks) spill cold to NVMe and page inside the 40-slot slack pool!
+    //   - Layers 0 & 1 MUST stay `all_resident == true` with ZERO `ssd_writes` during resident growth,
+    //     and two-tier LRU must evict Layers 2 & 3's cold slots instead of breaking Layers 0 & 1!
+    {
+        var pager = try MFlashKvPager.init(a, testing.io, dir, 224 * BLOCK_BYTES, 4); // 112-block slab
+        defer pager.deinit();
+
+        var rng = std.Random.DefaultPrng.init(0xD3F3_88ED);
+        const rnd = rng.random();
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+
+        var k_full: [4]mlx.mlx_array = undefined;
+        var v_full: [4]mlx.mlx_array = undefined;
+        const kv_buf = try a.alloc(f32, h_kv * max_kv * d);
+        defer a.free(kv_buf);
+        for (0..4) |l| {
+            fillDeterministic(rnd, kv_buf);
+            k_full[l] = try g.astype(try g.fromSlice(f32, kv_buf, &.{ 1, h_kv, max_kv, d }), .bfloat16);
+            fillDeterministic(rnd, kv_buf);
+            v_full[l] = try g.astype(try g.fromSlice(f32, kv_buf, &.{ 1, h_kv, max_kv, d }), .bfloat16);
+        }
+        const q_buf = try a.alloc(f32, h_q * d);
+        defer a.free(q_buf);
+        fillDeterministic(rnd, q_buf);
+        const q_arr = try g.astype(try g.fromSlice(f32, q_buf, &.{ 1, h_q, 1, d }), .bfloat16);
+
+        const hist = pager.allocHistory();
+        var spilled: [4]u32 = @splat(0);
+        var bt: [4]u32 = @splat(0);
+
+        // Phase A: Grow Layer 0 across 70 decode tokens (0 -> 63 unspilled recent blocks, 64 -> batch spill!).
+        // Select BOTH spilled blocks (<32) AND unspilled recent blocks (>=32) every step!
+        for (0..grow_tokens) |step| {
+            const cur_len: c_int = @intCast(init_nb * ratio + step);
+            const cur_nb: usize = @intCast(@divTrunc(cur_len, @as(c_int, @intCast(ratio))));
+            var sel: [kb]i32 = undefined;
+            for (0..kb - 2) |i| sel[i] = @intCast(i * 2);
+            sel[kb - 2] = @intCast(cur_nb - 2);
+            sel[kb - 1] = @intCast(cur_nb - 1);
+            const b_arr = mlx.mlx_array_new_data(&sel, &[_]c_int{ 1, 1, kb }, 3, .int32);
+            defer _ = mlx.mlx_array_free(b_arr);
+
+            const k_cur = try g.sliceAxis(k_full[0], 2, 0, cur_len);
+            const v_cur = try g.sliceAxis(v_full[0], 2, 0, cur_len);
+            const ref = (try sparse_decode.attend(s, q_arr, k_cur, v_cur, b_arr, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+            defer _ = mlx.mlx_array_free(ref);
+            const got = (try attendPagedSelection(&pager, hist, 0, null, q_arr, k_cur, v_cur, b_arr, @intCast(ratio), scale, 0, &spilled[0], &bt[0], s)) orelse return error.PagedDecodeDeclined;
+            defer _ = mlx.mlx_array_free(got);
+
+            const rf = try readF32Host(a, s, ref);
+            defer a.free(rf);
+            const gf = try readF32Host(a, s, got);
+            defer a.free(gf);
+            for (rf, gf) |rv, gv| try testing.expectEqual(rv, gv);
+
+            // Before crossing 64 new tokens, LUT was built ONCE and ZERO NVMe writes occurred!
+            if (step == 60) {
+                const st_mid = pager.stats();
+                try testing.expectEqual(@as(u64, 1), st_mid.lut_rebuilds);
+                try testing.expectEqual(@as(u64, 0), st_mid.ssd_writes);
+                try testing.expectEqual(@as(u32, init_nb), spilled[0]);
+            }
+        }
+        const st_a = pager.stats();
+        // After crossing 64 new tokens, batch spill fired ONCE (lut_rebuilds == 2), still ZERO NVMe writes!
+        try testing.expectEqual(@as(u64, 2), st_a.lut_rebuilds);
+        try testing.expectEqual(@as(u64, 0), st_a.ssd_writes);
+        try testing.expectEqual(@as(u64, grow_tokens), st_a.gpu_lut_steps);
+        try testing.expectEqual(@as(u32, init_nb + 16), spilled[0]);
+
+        // Phase B: Add Layer 1 (32 blocks -> 48+32=80 resident slots out of 112, leaving 32 slack slots)
+        // and Layer 2 (48 blocks -> does NOT fit without eviction -> spills cold to NVMe, pages in 32 slack slots).
+        // Repeatedly shift Layer 2 across different 16-block windows: two-tier LRU must keep Layers 0 & 1 resident!
+        const l1_len: c_int = @intCast(init_nb * ratio + 2);
+        const l2_len: c_int = @intCast(48 * ratio + 3);
+        const k1 = try g.sliceAxis(k_full[1], 2, 0, l1_len);
+        const v1 = try g.sliceAxis(v_full[1], 2, 0, l1_len);
+        const k2 = try g.sliceAxis(k_full[2], 2, 0, l2_len);
+        const v2 = try g.sliceAxis(v_full[2], 2, 0, l2_len);
+
+        const sel1 = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+        const b1 = mlx.mlx_array_new_data(&sel1, &[_]c_int{ 1, 1, kb }, 3, .int32);
+        defer _ = mlx.mlx_array_free(b1);
+        const g1 = (try attendPagedSelection(&pager, hist, 1, null, q_arr, k1, v1, b1, @intCast(ratio), scale, 0, &spilled[1], &bt[1], s)) orelse return error.PagedDecodeDeclined;
+        defer _ = mlx.mlx_array_free(g1);
+
+        // Run 8 steps on Layer 2 cycling over 3 disjoint 16-block windows (48 > 32 slack slots -> forces evictions!).
+        for (0..8) |step| {
+            const off: usize = (step % 3) * 16;
+            var sel2: [kb]i32 = undefined;
+            for (0..kb) |i| sel2[i] = @intCast(off + i);
+            const b2 = mlx.mlx_array_new_data(&sel2, &[_]c_int{ 1, 1, kb }, 3, .int32);
+            defer _ = mlx.mlx_array_free(b2);
+
+            const ref2 = (try sparse_decode.attend(s, q_arr, k2, v2, b2, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+            defer _ = mlx.mlx_array_free(ref2);
+            const got2 = (try attendPagedSelection(&pager, hist, 2, null, q_arr, k2, v2, b2, @intCast(ratio), scale, 0, &spilled[2], &bt[2], s)) orelse return error.PagedDecodeDeclined;
+            defer _ = mlx.mlx_array_free(got2);
+
+            const rf2 = try readF32Host(a, s, ref2);
+            defer a.free(rf2);
+            const gf2 = try readF32Host(a, s, got2);
+            defer a.free(gf2);
+            for (rf2, gf2) |rv, gv| try testing.expectEqual(rv, gv);
+        }
+        const st_b = pager.stats();
+        // Layers 0 & 1 stayed 100% resident while Layer 2 genuinely paged & evicted against NVMe!
+        try testing.expectEqual(@as(u64, 2), st_b.resident_layers);
+        try testing.expectEqual(@as(u64, 1), st_b.paged_layers);
+        try testing.expect(st_b.evictions > 0);
+        try testing.expect(st_b.ssd_reads > 0);
+        try testing.expectEqual(@as(u64, 0), st_b.lazy_writebacks);
+
+        // Phase C: Now force heavy pressure (Layer 3 demands 48 hot blocks > 32 slack slots) so dirty
+        // resident blocks of Layer 0 ARE evicted -> lazy writeback MUST persist them cleanly to NVMe,
+        // and re-attending Layer 0's evicted blocks MUST match full attend bit-for-bit!
+        const l3_len: c_int = @intCast(48 * ratio + 1);
+        const k3 = try g.sliceAxis(k_full[3], 2, 0, l3_len);
+        const v3 = try g.sliceAxis(v_full[3], 2, 0, l3_len);
+        // Demand 24 blocks from Layer 3 + 24 blocks from Layer 2 (48 > 32 slack)
+        // so two-tier LRU MUST evict dirty resident slots from Layer 0!
+        const kb_heavy: usize = 24;
+        for (0..2) |w| {
+            var sel_w: [kb_heavy]i32 = undefined;
+            for (0..kb_heavy) |i| sel_w[i] = @intCast(w * kb_heavy + i);
+            const bw = mlx.mlx_array_new_data(&sel_w, &[_]c_int{ 1, 1, kb_heavy }, 3, .int32);
+            defer _ = mlx.mlx_array_free(bw);
+            const g3 = (try attendPagedSelection(&pager, hist, 3, null, q_arr, k3, v3, bw, @intCast(ratio), scale, 0, &spilled[3], &bt[3], s)) orelse return error.PagedDecodeDeclined;
+            defer _ = mlx.mlx_array_free(g3);
+            const g2 = (try attendPagedSelection(&pager, hist, 2, null, q_arr, k2, v2, bw, @intCast(ratio), scale, 0, &spilled[2], &bt[2], s)) orelse return error.PagedDecodeDeclined;
+            defer _ = mlx.mlx_array_free(g2);
+        }
+
+        // Re-attend Layer 0's earliest blocks [0..15] (which were NEVER eagerly written to NVMe — ONLY
+        // saved via lazy writeback on eviction!) and confirm 0.000e0 bit-exact parity!
+        const k0_end = try g.sliceAxis(k_full[0], 2, 0, @intCast(max_kv));
+        const v0_end = try g.sliceAxis(v_full[0], 2, 0, @intCast(max_kv));
+        const sel0_old = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+        const b0_old = mlx.mlx_array_new_data(&sel0_old, &[_]c_int{ 1, 1, kb }, 3, .int32);
+        defer _ = mlx.mlx_array_free(b0_old);
+        const ref0 = (try sparse_decode.attend(s, q_arr, k0_end, v0_end, b0_old, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+        defer _ = mlx.mlx_array_free(ref0);
+        const got0 = (try attendPagedSelection(&pager, hist, 0, null, q_arr, k0_end, v0_end, b0_old, @intCast(ratio), scale, 0, &spilled[0], &bt[0], s)) orelse return error.PagedDecodeDeclined;
+        defer _ = mlx.mlx_array_free(got0);
+        const rf0 = try readF32Host(a, s, ref0);
+        defer a.free(rf0);
+        const gf0 = try readF32Host(a, s, got0);
+        defer a.free(gf0);
+        for (rf0, gf0) |rv, gv| try testing.expectEqual(rv, gv);
+
+        const st_c = pager.stats();
+        std.debug.print("[mflash-pager deferred+lazy-wb] lut_steps={d} slab_steps={d} lut_rebuilds={d} lazy_wb={d} ssd_writes={d} ssd_reads={d} evictions={d}\n", .{
+            st_c.gpu_lut_steps, st_c.direct_slab_steps, st_c.lut_rebuilds, st_c.lazy_writebacks, st_c.ssd_writes, st_c.ssd_reads, st_c.evictions,
+        });
+        try testing.expect(st_c.lazy_writebacks > 0);
+        try testing.expect(st_c.direct_slab_steps > 0);
+        try testing.expectEqual(@as(u64, 0), st_c.fallback_gather_steps);
+        pager.invalidateHistory(hist);
+    }
+    try testing.expectEqual(live_before, ops.liveForTest());
+}
+
+test "MFlashKvPager: dense MSA2 (block=16, hd=256, bf16) routes through zero-copy GPU-LUT + miss-delta slab without compact gather fallback" {
+    if (!parity.mlxDeviceUsable()) return;
+    const msa2 = @import("../blocks/attention/msa2.zig");
+    const live_before = ops.liveForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const dir = path_buf[0..dir_len];
+
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const h_q: usize = 24;
+    const h_kv: usize = 4;
+    const d: usize = 256;
+    const block_size: u32 = 16;
+    const budget: u32 = 256; // kb = 16 blocks
+    const l_max: usize = 640; // 40 blocks * 16 = 640 tokens (1 block = 64 KiB = 16 pages)
+    const scale: f32 = 1.0 / 16.0;
+
+    // 50-block slab (50 * 16 = 800 pages = 3.2 MiB): fits Layer 0 (40 blocks) 100% resident on GPU-LUT
+    // with ZERO NVMe writes, then Layer 1 (40 blocks -> total 80 > 50) triggers real NVMe paging + lazy WB!
+    {
+        var pager = try MFlashKvPager.init(a, testing.io, dir, 800 * BLOCK_BYTES, 4);
+        defer pager.deinit();
+
+        var kv_cache = try KVCache.init(a, 2);
+        defer kv_cache.deinit();
+        kv_cache.attachMFlashPager(&pager);
+
+        var rng = std.Random.DefaultPrng.init(0xDE45_A5A2);
+        const rnd = rng.random();
+        const q_buf = try a.alloc(f32, h_q * d);
+        defer a.free(q_buf);
+        const k_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(k_buf);
+        const v_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(v_buf);
+        fillDeterministic(rnd, q_buf);
+        fillDeterministic(rnd, k_buf);
+        fillDeterministic(rnd, v_buf);
+
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const q_arr = try g.astype(try g.fromSlice(f32, q_buf, &.{ 1, h_q, 1, d }), .bfloat16);
+        const k0 = try g.astype(try g.fromSlice(f32, k_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        const v0 = try g.astype(try g.fromSlice(f32, v_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        fillDeterministic(rnd, k_buf);
+        fillDeterministic(rnd, v_buf);
+        const k1 = try g.astype(try g.fromSlice(f32, k_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        const v1 = try g.astype(try g.fromSlice(f32, v_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+
+        var ref_bar0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_bar0);
+        var ref_toks0: usize = 0;
+        const ref_slot0: msa2.Msa2KeyIndexSlot = .{ .k_bar = &ref_bar0, .pooled_tokens = &ref_toks0 };
+
+        // Phase 1: Layer 0 grows 512 -> 530 -> 576 -> 640 fully resident on GPU-LUT (ZERO ssd_writes, ZERO fallback!).
+        var cur_pos: c_int = 0;
+        for ([_]c_int{ 512, 530, 576, 640 }) |target_len| {
+            const k_add = try g.sliceAxis(k0, 2, cur_pos, target_len);
+            const v_add = try g.sliceAxis(v0, 2, cur_pos, target_len);
+            var view = try kv_cache.update(0, k_add, v_add, s, 0);
+            defer view.deinit();
+            cur_pos = target_len;
+
+            const ref_out = try msa2.gqaSparseAttentionWithCache(&g, q_arr, try g.sliceAxis(k0, 2, 0, target_len), try g.sliceAxis(v0, 2, 0, target_len), scale, budget, block_size, 4, 2, 4, ref_slot0);
+            const e = &kv_cache.entries[0];
+            const paged_out = try msa2.gqaSparseAttentionWithCache(&g, q_arr, view.k, view.v, scale, budget, block_size, 4, 2, 4, .{
+                .k_bar = &e.msa2_k_bar,
+                .pooled_tokens = &e.msa2_pooled_tokens,
+                .pager = &pager,
+                .history_id = kv_cache.mflash_history_id,
+                .layer = 0,
+                .spilled_blocks = &e.mflash_spilled_blocks,
+                .block_tokens_out = &e.mflash_block_tokens,
+                .kv_base_tokens = e.base,
+                .total_kv_tokens = e.offset,
+            });
+            const rf = try readF32Host(a, s, ref_out);
+            defer a.free(rf);
+            const gf = try readF32Host(a, s, paged_out);
+            defer a.free(gf);
+            for (rf, gf) |rv, gv| try testing.expectEqual(rv, gv);
+        }
+        const st1 = pager.stats();
+        try testing.expectEqual(@as(u64, 4), st1.gpu_lut_steps);
+        try testing.expectEqual(@as(u64, 0), st1.ssd_writes);
+        try testing.expectEqual(@as(u64, 0), st1.fallback_gather_steps);
+
+        // Phase 2: Layer 1 (40 blocks -> total 80 > 50) overflows into NVMe -> Layer 1 uses direct slab + auto prefetch!
+        var view1 = try kv_cache.update(1, k1, v1, s, 0);
+        defer view1.deinit();
+        var ref_bar1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_bar1);
+        var ref_toks1: usize = 0;
+        const ref_out1 = try msa2.gqaSparseAttentionWithCache(&g, q_arr, k1, v1, scale, budget, block_size, 4, 2, 4, .{ .k_bar = &ref_bar1, .pooled_tokens = &ref_toks1 });
+        const e1 = &kv_cache.entries[1];
+        const paged_out1 = try msa2.gqaSparseAttentionWithCache(&g, q_arr, view1.k, view1.v, scale, budget, block_size, 4, 2, 4, .{
+            .k_bar = &e1.msa2_k_bar,
+            .pooled_tokens = &e1.msa2_pooled_tokens,
+            .pager = &pager,
+            .history_id = kv_cache.mflash_history_id,
+            .layer = 1,
+            .spilled_blocks = &e1.mflash_spilled_blocks,
+            .block_tokens_out = &e1.mflash_block_tokens,
+            .kv_base_tokens = e1.base,
+            .total_kv_tokens = e1.offset,
+        });
+        const rf1 = try readF32Host(a, s, ref_out1);
+        defer a.free(rf1);
+        const gf1 = try readF32Host(a, s, paged_out1);
+        defer a.free(gf1);
+        for (rf1, gf1) |rv, gv| try testing.expectEqual(rv, gv);
+
+        const st2 = pager.stats();
+        try testing.expect(st2.direct_slab_steps >= 1);
+        try testing.expect(st2.ssd_reads > 0);
+        try testing.expect(st2.lazy_writebacks > 0);
+        try testing.expectEqual(@as(u64, 0), st2.fallback_gather_steps);
     }
     try testing.expectEqual(live_before, ops.liveForTest());
 }

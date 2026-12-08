@@ -386,6 +386,73 @@ pub const IoPool = struct {
             .batches = batches,
         };
     }
+
+    /// Synchronous direct-NVMe striped read with zero heap allocations for waves <= 64 extents
+    /// and an inline zero-wakeup fast path for single-extent reads.
+    pub fn readSync(self: *IoPool, requests: []const IoRequest, out_results: []IoStatus) !void {
+        if (requests.len == 0) return;
+        if (out_results.len < requests.len) return error.ResultBufferTooSmall;
+        if (requests.len == 1) {
+            const req = requests[0];
+            const off: i64 = @intCast(req.block_id * BLOCK_BYTES);
+            if (preadExact(self.shared_fd, req.address, req.len, off)) {
+                out_results[0] = .{ .code = .success, .errno_val = 0 };
+            } else {
+                out_results[0] = .{ .code = .nvme_error, .errno_val = -1 };
+            }
+            return;
+        }
+        const STACK_MAX: usize = 64;
+        if (requests.len > STACK_MAX) {
+            var wave = try self.submitStriped(requests, .read);
+            wave.finish(out_results);
+            return;
+        }
+
+        const qn = self.links.len;
+        var counts: [MAX_QUEUES]usize = @splat(0);
+        var offsets: [MAX_QUEUES]usize = @splat(0);
+        for (requests, 0..) |_, idx| {
+            counts[idx % qn] += 1;
+        }
+        var total: usize = 0;
+        for (0..qn) |qi| {
+            offsets[qi] = total;
+            total += counts[qi];
+        }
+
+        var flat_reqs: [STACK_MAX]IoRequest = undefined;
+        var flat_res: [STACK_MAX]IoStatus = undefined;
+        var flat_orig: [STACK_MAX]usize = undefined;
+        var write_pos: [MAX_QUEUES]usize = offsets;
+        for (requests, 0..) |r, idx| {
+            const qi = idx % qn;
+            const pos = write_pos[qi];
+            flat_reqs[pos] = r;
+            flat_orig[pos] = idx;
+            write_pos[qi] = pos + 1;
+        }
+
+        var batches: [MAX_QUEUES]IoBatch = undefined;
+        for (0..qn) |qi| {
+            const lo = offsets[qi];
+            const hi = lo + counts[qi];
+            batches[qi] = .{
+                .link = self.links[qi],
+                .requests = flat_reqs[lo..hi],
+                .results = flat_res[lo..hi],
+            };
+        }
+        try submitBatches(batches[0..qn], .read);
+        finishBatches(batches[0..qn]);
+        for (0..qn) |qi| {
+            const lo = offsets[qi];
+            const hi = lo + counts[qi];
+            for (flat_res[lo..hi], flat_orig[lo..hi]) |st, orig_idx| {
+                out_results[orig_idx] = st;
+            }
+        }
+    }
 };
 
 /// Configured parallel queue count from `MLX_SERVE_MFLASH_QUEUES` (clamped 1..32, default 8).

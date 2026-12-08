@@ -16,11 +16,18 @@ pub const HEADER = kernelSource("kernels/attention/qsa_decode_header.metal");
 
 pub const PARTS_SOURCE = kernelSource("kernels/attention/qsa_decode_parts.metal");
 
+pub const PARTS_PAGED_SOURCE = kernelSource("kernels/attention/qsa_decode_parts_paged.metal");
 // One threadgroup a head. An empty split writes l = 0, the skip flag.
 pub const MERGE_SOURCE = kernelSource("kernels/attention/qsa_decode_merge.metal");
 
 var parts_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var parts_paged_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+const PagedKey = struct { hq: c_int, hk: c_int, kb: c_int, ratio: c_int, ns: c_int, use_lut: c_int, has_recent: c_int };
+const PagedCfgs = struct { key: PagedKey, parts: mlx.mlx_fast_metal_kernel_config, merge: mlx.mlx_fast_metal_kernel_config };
+var paged_cfgs: [16]?PagedCfgs = @splat(null);
+var paged_cfgs_next: usize = 0;
 
 const Key = struct { hq: c_int, hk: c_int, kb: c_int, ratio: c_int, ns: c_int };
 const Cfgs = struct { key: Key, parts: mlx.mlx_fast_metal_kernel_config, merge: mlx.mlx_fast_metal_kernel_config };
@@ -70,6 +77,48 @@ fn configsFor(key: Key) !Cfgs {
     }
     decode_cfgs[slot] = .{ .key = key, .parts = parts, .merge = merge };
     return decode_cfgs[slot].?;
+}
+
+fn pagedConfigsFor(key: PagedKey) !PagedCfgs {
+    for (paged_cfgs) |maybe_c| {
+        if (maybe_c) |c| {
+            if (std.meta.eql(c.key, key)) return c;
+        }
+    }
+    const gqa = @divExact(key.hq, key.hk);
+    const parts = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(parts);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(parts, &[_]c_int{ key.hq, key.ns, BD }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(parts, &[_]c_int{ key.hq, key.ns, 2 }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(parts, key.ns * gqa * 32, key.hk, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(parts, gqa * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(parts, "T", .bfloat16));
+    inline for (.{
+        .{ "GQA", gqa },
+        .{ "KB", key.kb },
+        .{ "RATIO", key.ratio },
+        .{ "CH", CH },
+        .{ "NS", key.ns },
+        .{ "USE_LUT", key.use_lut },
+        .{ "HAS_RECENT", key.has_recent },
+    }) |kv| {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(parts, kv[0], kv[1]));
+    }
+    const merge = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(merge);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(merge, &[_]c_int{ 1, key.hq, 1, BD }, 4, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(merge, BD * key.hq, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(merge, BD, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(merge, "T", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge, "NS", key.ns));
+    const slot = paged_cfgs_next;
+    paged_cfgs_next = (paged_cfgs_next + 1) % paged_cfgs.len;
+    if (paged_cfgs[slot]) |old| {
+        _ = mlx.mlx_fast_metal_kernel_config_free(old.parts);
+        _ = mlx.mlx_fast_metal_kernel_config_free(old.merge);
+    }
+    paged_cfgs[slot] = .{ .key = key, .parts = parts, .merge = merge };
+    return paged_cfgs[slot].?;
 }
 
 /// `[1, Hq, 1, 256]` bf16 attention of one query row `q` over the keys `blocks` `[1, 1, kb]` int32
@@ -137,16 +186,26 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
 /// Zero-copy split-tail variant of `attend`: attends `q [1, Hq, 1, 256]` over `blocks [1, 1, kb]`
 /// indexed inside a persistent block-only `slab_k`/`slab_v` (`kL % ratio == 0`, `kL / ratio >= kb`),
 /// plus an optional separate incomplete tail `tail_k`/`tail_v [1, Hk, tail_len, 256]` (`0 < tail_len < ratio`).
-/// Keeps `slab_k`/`slab_v` 100% read-only (zero slab copy, zero tail scatter) and is bit-exact
-/// (0.000e0 diff) to `attend` on full KV whenever `(kb * ratio) % 32 == 0`.
-pub fn attendSplitTail(
+/// Fused 2-dispatch paged-slab + optional GPU-LUT + optional recent-window/tail attention:
+///   - `blocks [1, 1, kb]` int32: logical block IDs (when `lut_opt != null`) or direct slab slot IDs
+///     (`>= 0` in `slab_k`/`slab_v`, `< 0` encoding `-(recent_block + 1)` in `recent_k`/`recent_v`).
+///   - `lut_opt`: optional 1-D `[spilled_blocks]` int32 GPU LUT (`len >= 8` for `device int*`).
+///     When non-null, logical IDs `< lut.len` map via `lut[bid]` into `slab_k`/`slab_v` and IDs
+///     `>= lut.len` read directly from `recent_k`/`recent_v` at `(bid - lut.len) * ratio`.
+///   - `recent_k`/`recent_v`: optional `[1, Hk, rL, 256]` bf16 zero-copy slice holding unspilled
+///     complete blocks `[0 .. (rL/ratio)*ratio)` plus any incomplete tail `[(rL/ratio)*ratio .. rL)`.
+///
+/// Always executes in 2 Metal dispatches (`parts_paged` + `merge`), matching stock `attend` 1:1
+/// (0.000e0 bit-exact) with zero `clip`, zero `take_axis`, zero `concat`, and zero KV copy.
+pub fn attendPaged(
     s: mlx.mlx_stream,
     q: mlx.mlx_array,
     slab_k: mlx.mlx_array,
     slab_v: mlx.mlx_array,
     blocks: mlx.mlx_array,
-    tail_k: ?mlx.mlx_array,
-    tail_v: ?mlx.mlx_array,
+    lut_opt: ?mlx.mlx_array,
+    recent_k: ?mlx.mlx_array,
+    recent_v: ?mlx.mlx_array,
     ratio: c_int,
     attn_scale: f32,
 ) !?mlx.mlx_array {
@@ -162,19 +221,26 @@ pub fn attendSplitTail(
     const hq = qs[1];
     const hk = ks[1];
     if (hk <= 0 or ratio <= 0 or bs[2] < 8 or @rem(hq, hk) != 0 or @divTrunc(hq, hk) > 32 or @rem(CH, ratio) != 0) return null;
-    if (@rem(ks[2], ratio) != 0 or @divTrunc(ks[2], ratio) < bs[2]) return null;
+    if (@rem(ks[2], ratio) != 0 or ks[2] < ratio) return null;
 
-    var has_tail = false;
-    if (tail_k) |tk| {
-        if (tk.ctx != null) {
-            const tv = tail_v orelse return null;
-            if (tv.ctx == null) return null;
-            if (mlx.mlx_array_ndim(tk) != 4 or mlx.mlx_array_ndim(tv) != 4) return null;
-            if (mlx.mlx_array_dtype(tk) != .bfloat16 or mlx.mlx_array_dtype(tv) != .bfloat16) return null;
-            const ts = mlx.getShape(tk);
-            if (!std.mem.eql(c_int, ts, mlx.getShape(tv))) return null;
-            if (ts[0] != 1 or ts[1] != hk or ts[3] != BD or ts[2] >= ratio) return null;
-            has_tail = ts[2] > 0;
+    var use_lut: c_int = 0;
+    if (lut_opt) |lut| {
+        if (lut.ctx == null or mlx.mlx_array_ndim(lut) != 1 or mlx.mlx_array_dtype(lut) != .int32) return null;
+        if (mlx.getShape(lut)[0] < 8) return null;
+        use_lut = 1;
+    }
+
+    var has_recent: c_int = 0;
+    if (recent_k) |rk| {
+        if (rk.ctx != null) {
+            const rv = recent_v orelse return null;
+            if (rv.ctx == null) return null;
+            if (mlx.mlx_array_ndim(rk) != 4 or mlx.mlx_array_ndim(rv) != 4) return null;
+            if (mlx.mlx_array_dtype(rk) != .bfloat16 or mlx.mlx_array_dtype(rv) != .bfloat16) return null;
+            const rs = mlx.getShape(rk);
+            if (!std.mem.eql(c_int, rs, mlx.getShape(rv))) return null;
+            if (rs[0] != 1 or rs[1] != hk or rs[3] != BD) return null;
+            if (rs[2] > 0) has_recent = 1;
         }
     }
 
@@ -185,86 +251,82 @@ pub fn attendSplitTail(
     defer _ = mlx.mlx_array_free(b_c);
     try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
 
-    if (parts_kernel == null) {
-        parts_kernel = try newKernel("msv_qsa_dec_parts", &.{ "q", "scl", "blocks", "k", "v" }, &.{ "pacc", "pml" }, PARTS_SOURCE);
+    if (parts_paged_kernel == null) {
+        parts_paged_kernel = try newKernel(
+            "msv_qsa_dec_parts_paged",
+            &.{ "q", "scl", "blocks", "lut", "k", "v", "rk", "rv" },
+            &.{ "pacc", "pml" },
+            PARTS_PAGED_SOURCE,
+        );
+    }
+    if (merge_kernel == null) {
         merge_kernel = try newKernel("msv_qsa_dec_merge", &.{ "pacc", "pml" }, &.{"out"}, MERGE_SOURCE);
     }
+
     const scl_data = [_]f32{attn_scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
 
-    const ns_main = @divTrunc(bs[2] * ratio + CH - 1, CH);
-    const c_main = try configsFor(.{ .hq = hq, .hk = hk, .kb = bs[2], .ratio = ratio, .ns = ns_main });
+    const ns = @divTrunc(bs[2] * ratio + (if (has_recent != 0) ratio - 1 else 0) + CH - 1, CH);
+    const c = try pagedConfigsFor(.{
+        .hq = hq,
+        .hk = hk,
+        .kb = bs[2],
+        .ratio = ratio,
+        .ns = ns,
+        .use_lut = use_lut,
+        .has_recent = has_recent,
+    });
 
-    const ins_main = [_]mlx.mlx_array{ q_c, scl, b_c, slab_k, slab_v };
-    const in_vec_main = mlx.mlx_vector_array_new_data(&ins_main, ins_main.len);
-    defer _ = mlx.mlx_vector_array_free(in_vec_main);
-    var parts_main = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(parts_main);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts_main, parts_kernel.?, in_vec_main, c_main.parts, s));
-    if (mlx.mlx_vector_array_size(parts_main) != 2) return error.MetalKernelBadOutputCount;
-    var pacc_main = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pacc_main);
-    var pml_main = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pml_main);
-    try mlx.check(mlx.mlx_vector_array_get(&pacc_main, parts_main, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&pml_main, parts_main, 1));
+    const lut_in = if (use_lut != 0) lut_opt.? else b_c;
+    const rk_in = if (has_recent != 0) recent_k.? else slab_k;
+    const rv_in = if (has_recent != 0) recent_v.? else slab_v;
+    const ins = [_]mlx.mlx_array{ q_c, scl, b_c, lut_in, slab_k, slab_v, rk_in, rv_in };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts, parts_paged_kernel.?, in_vec, c.parts, s));
+    if (mlx.mlx_vector_array_size(parts) != 2) return error.MetalKernelBadOutputCount;
+    var pacc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pacc);
+    var pml = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pml);
+    try mlx.check(mlx.mlx_vector_array_get(&pacc, parts, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pml, parts, 1));
 
-    if (!has_tail) {
-        const merge_in = [_]mlx.mlx_array{ pacc_main, pml_main };
-        const merge_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
-        defer _ = mlx.mlx_vector_array_free(merge_vec);
-        var o = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(o);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, merge_kernel.?, merge_vec, c_main.merge, s));
-        if (mlx.mlx_vector_array_size(o) != 1) return error.MetalKernelBadOutputCount;
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_vector_array_get(&out, o, 0));
-        return out;
-    }
-
-    const c_tail = try configsFor(.{ .hq = hq, .hk = hk, .kb = bs[2], .ratio = ratio, .ns = 1 });
-    const ins_tail = [_]mlx.mlx_array{ q_c, scl, b_c, tail_k.?, tail_v.? };
-    const in_vec_tail = mlx.mlx_vector_array_new_data(&ins_tail, ins_tail.len);
-    defer _ = mlx.mlx_vector_array_free(in_vec_tail);
-    var parts_tail = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(parts_tail);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts_tail, parts_kernel.?, in_vec_tail, c_tail.parts, s));
-    if (mlx.mlx_vector_array_size(parts_tail) != 2) return error.MetalKernelBadOutputCount;
-    var pacc_tail = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pacc_tail);
-    var pml_tail = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pml_tail);
-    try mlx.check(mlx.mlx_vector_array_get(&pacc_tail, parts_tail, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&pml_tail, parts_tail, 1));
-
-    const pacc_parts = [_]mlx.mlx_array{ pacc_main, pacc_tail };
-    const pacc_vec = mlx.mlx_vector_array_new_data(&pacc_parts, 2);
-    defer _ = mlx.mlx_vector_array_free(pacc_vec);
-    var pacc_all = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pacc_all);
-    try mlx.check(mlx.mlx_concatenate_axis(&pacc_all, pacc_vec, 1, s));
-
-    const pml_parts = [_]mlx.mlx_array{ pml_main, pml_tail };
-    const pml_vec = mlx.mlx_vector_array_new_data(&pml_parts, 2);
-    defer _ = mlx.mlx_vector_array_free(pml_vec);
-    var pml_all = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pml_all);
-    try mlx.check(mlx.mlx_concatenate_axis(&pml_all, pml_vec, 1, s));
-
-    const c_merge = try configsFor(.{ .hq = hq, .hk = hk, .kb = bs[2], .ratio = ratio, .ns = ns_main + 1 });
-    const merge_in = [_]mlx.mlx_array{ pacc_all, pml_all };
+    const merge_in = [_]mlx.mlx_array{ pacc, pml };
     const merge_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
     defer _ = mlx.mlx_vector_array_free(merge_vec);
     var o = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(o);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, merge_kernel.?, merge_vec, c_merge.merge, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, merge_kernel.?, merge_vec, c.merge, s));
     if (mlx.mlx_vector_array_size(o) != 1) return error.MetalKernelBadOutputCount;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, o, 0));
     return out;
+}
+
+/// Zero-copy split-tail variant of `attend`: attends `q [1, Hq, 1, 256]` over `blocks [1, 1, kb]`
+/// indexed inside a persistent block-only `slab_k`/`slab_v` (`kL % ratio == 0`, `kL / ratio >= kb`),
+/// plus an optional separate incomplete tail `tail_k`/`tail_v [1, Hk, tail_len, 256]` (`0 < tail_len < ratio`).
+/// Delegates to the fused 2-dispatch `attendPaged` kernel (0.000e0 bit-exact to `attend`).
+pub fn attendSplitTail(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    slab_k: mlx.mlx_array,
+    slab_v: mlx.mlx_array,
+    blocks: mlx.mlx_array,
+    tail_k: ?mlx.mlx_array,
+    tail_v: ?mlx.mlx_array,
+    ratio: c_int,
+    attn_scale: f32,
+) !?mlx.mlx_array {
+    if (tail_k) |tk| {
+        if (tk.ctx != null and mlx.mlx_array_ndim(tk) == 4 and mlx.getShape(tk)[2] >= ratio) return null;
+    }
+    return attendPaged(s, q, slab_k, slab_v, blocks, null, tail_k, tail_v, ratio, attn_scale);
 }
 
 const testing = std.testing;
@@ -514,5 +576,94 @@ test "qsa decode: attendSplitTail matches full attend bit-for-bit across zero an
         const wh = try hostF32(s, want);
         defer _ = mlx.mlx_array_free(wh.arr);
         for (gh.data, wh.data) |gv, wv| try testing.expectEqual(wv, gv);
+    }
+}
+
+test "qsa decode: attendPaged fused GPU-LUT + recent unspilled blocks + tail matches full attend bit-for-bit (ratio=4 & block=16)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const hq: usize = 16;
+    const hk: usize = 2;
+    const scale: f32 = 1.0 / 16.0;
+
+    inline for (.{ .{ @as(usize, 4), @as(usize, 16) }, .{ @as(usize, 16), @as(usize, 16) } }) |cfg| {
+        const ratio = cfg[0];
+        const kb = cfg[1];
+        const spilled_nb: usize = 32;
+        const recent_nb: usize = 4;
+        const tail_len: usize = if (ratio == 4) 3 else 7;
+        const total_nb = spilled_nb + recent_nb;
+        const kv = total_nb * ratio + tail_len;
+
+        const q = try randomBf16(s, &[_]c_int{ 1, @intCast(hq), 1, BD }, 700 + ratio);
+        defer _ = mlx.mlx_array_free(q);
+        const kfull = try randomBf16(s, &[_]c_int{ 1, @intCast(hk), @intCast(kv), BD }, 800 + ratio);
+        defer _ = mlx.mlx_array_free(kfull);
+        const vfull = try randomBf16(s, &[_]c_int{ 1, @intCast(hk), @intCast(kv), BD }, 900 + ratio);
+        defer _ = mlx.mlx_array_free(vfull);
+
+        // Permute spilled blocks into reverse slots in slab_k/slab_v to verify LUT indirection!
+        var lut_host: [spilled_nb]i32 = undefined;
+        var inv_perm: [spilled_nb * ratio]i32 = undefined;
+        for (0..spilled_nb) |b| {
+            const slot = spilled_nb - 1 - b;
+            lut_host[b] = @intCast(slot);
+            for (0..ratio) |r| inv_perm[slot * ratio + r] = @intCast(b * ratio + r);
+        }
+        const perm_arr = mlx.mlx_array_new_data(&inv_perm, &[_]c_int{@intCast(spilled_nb * ratio)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(perm_arr);
+        var slab_k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(slab_k);
+        var slab_v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(slab_v);
+        try mlx.check(mlx.mlx_take_axis(&slab_k, kfull, perm_arr, 2, s));
+        try mlx.check(mlx.mlx_take_axis(&slab_v, vfull, perm_arr, 2, s));
+
+        const st = [_]c_int{ 1, 1, 1, 1 };
+        var rec_k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rec_k);
+        var rec_v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rec_v);
+        try mlx.check(mlx.mlx_slice(&rec_k, kfull, &[_]c_int{ 0, 0, @intCast(spilled_nb * ratio), 0 }, 4, &[_]c_int{ 1, @intCast(hk), @intCast(kv), BD }, 4, &st, 4, s));
+        try mlx.check(mlx.mlx_slice(&rec_v, vfull, &[_]c_int{ 0, 0, @intCast(spilled_nb * ratio), 0 }, 4, &[_]c_int{ 1, @intCast(hk), @intCast(kv), BD }, 4, &st, 4, s));
+
+        // Mix spilled blocks [0..31] AND unspilled recent blocks [32..35]!
+        var sel: [kb]i32 = undefined;
+        var direct_slots: [kb]i32 = undefined;
+        for (0..kb - 3) |i| {
+            sel[i] = @intCast(i * 2 + 1);
+            direct_slots[i] = lut_host[@intCast(sel[i])];
+        }
+        sel[kb - 3] = @intCast(spilled_nb);
+        sel[kb - 2] = @intCast(spilled_nb + 2);
+        sel[kb - 1] = @intCast(spilled_nb + 3);
+        direct_slots[kb - 3] = -1;
+        direct_slots[kb - 2] = -3;
+        direct_slots[kb - 1] = -4;
+
+        const blocks_arr = mlx.mlx_array_new_data(&sel, &[_]c_int{ 1, 1, @intCast(kb) }, 3, .int32);
+        defer _ = mlx.mlx_array_free(blocks_arr);
+        const lut_arr = mlx.mlx_array_new_data(&lut_host, &[_]c_int{@intCast(spilled_nb)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(lut_arr);
+        const slots_arr = mlx.mlx_array_new_data(&direct_slots, &[_]c_int{ 1, 1, @intCast(kb) }, 3, .int32);
+        defer _ = mlx.mlx_array_free(slots_arr);
+
+        const want = (try attend(s, q, kfull, vfull, blocks_arr, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+        defer _ = mlx.mlx_array_free(want);
+        const got_lut = (try attendPaged(s, q, slab_k, slab_v, blocks_arr, lut_arr, rec_k, rec_v, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+        defer _ = mlx.mlx_array_free(got_lut);
+        const got_direct = (try attendPaged(s, q, slab_k, slab_v, slots_arr, null, rec_k, rec_v, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+        defer _ = mlx.mlx_array_free(got_direct);
+
+        const wh = try hostF32(s, want);
+        defer _ = mlx.mlx_array_free(wh.arr);
+        const lh = try hostF32(s, got_lut);
+        defer _ = mlx.mlx_array_free(lh.arr);
+        const dh = try hostF32(s, got_direct);
+        defer _ = mlx.mlx_array_free(dh.arr);
+        for (wh.data, lh.data, dh.data) |wv, lv, dv| {
+            try testing.expectEqual(wv, lv);
+            try testing.expectEqual(wv, dv);
+        }
     }
 }
