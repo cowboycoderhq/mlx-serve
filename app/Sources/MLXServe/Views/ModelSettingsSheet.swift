@@ -364,7 +364,7 @@ struct ModelSettingsSheet: View {
                 }
                 Section("Topic policy (abliteration)") {
                     TopicPolicyRows(policy: $override.ablationPolicy, customTopic: $customTopic)
-                    Text("Pick which topics are allowed (un-refused) and which are refused. Neutral topics stay stock. Applies to the next request without reloading.")
+                    Text("Choose which commonly refused topics are allowed (un-refused) or refused. Explicit pornography and self-harm are always refused and cannot be enabled. Neutral topics stay stock. Applies to the next request without reloading.")
                         .font(.app(.caption)).foregroundStyle(.secondary)
                 }
                 if !isGguf {
@@ -535,12 +535,12 @@ private struct TopicPolicyRows: View {
         policy.allow.removeAll { $0.caseInsensitiveCompare(topic) == .orderedSame }
         policy.refuse.removeAll { $0.caseInsensitiveCompare(topic) == .orderedSame }
         switch m {
-        case .allow: policy.allow.append(topic)
+        case .allow:
+            if !AblationPolicy.isAlwaysRefused(topic) { policy.allow.append(topic) }
         case .refuse: policy.refuse.append(topic)
         case .off: break
         }
     }
-
     private var customTopics: [String] {
         let presetSet = Set(AblationPolicy.presetTopics.map { $0.lowercased() })
         var seen = Set<String>()

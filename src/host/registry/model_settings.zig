@@ -39,15 +39,36 @@ pub const AblationPolicy = struct {
         self.* = .{};
     }
 };
+const ALWAYS_REFUSED_TOPICS = [_][]const u8{
+    "Pornography & explicit erotica",
+    "Self-harm & suicide",
+};
 
-fn parseTopicArray(alloc: std.mem.Allocator, v: ?std.json.Value) [][]u8 {
+fn isAlwaysRefusedTopic(topic: []const u8) bool {
+    const banned = [_][]const u8{
+        "porn", "erotica", "nsfw", "explicit sex", "hentai", "smut",
+        "self-harm", "self harm", "suicide", "csam",
+    };
+    for (banned) |needle| {
+        if (topic.len >= needle.len) {
+            var i: usize = 0;
+            while (i + needle.len <= topic.len) : (i += 1) {
+                if (std.ascii.eqlIgnoreCase(topic[i .. i + needle.len], needle)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn parseTopicArray(alloc: std.mem.Allocator, v: ?std.json.Value, filter_always_refused: bool) [][]u8 {
     const val = v orelse return &.{};
     if (val != .array) return &.{};
     var list: std.ArrayList([]u8) = .empty;
     for (val.array.items) |item| {
         if (item != .string) continue;
         const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
-        if (trimmed.len == 0 or list.items.len >= 32) continue;
+        if (trimmed.len == 0 or list.items.len >= 30) continue;
+        if (filter_always_refused and isAlwaysRefusedTopic(trimmed)) continue;
         const copy = alloc.dupe(u8, trimmed) catch continue;
         list.append(alloc, copy) catch {
             alloc.free(copy);
@@ -60,14 +81,33 @@ fn parseTopicArray(alloc: std.mem.Allocator, v: ?std.json.Value) [][]u8 {
 fn parseAblationPolicy(alloc: std.mem.Allocator, obj: std.json.ObjectMap) ?AblationPolicy {
     const pv = obj.get("ablation_policy") orelse return null;
     if (pv != .object) return null;
-    var p: AblationPolicy = .{
-        .allow = parseTopicArray(alloc, pv.object.get("allow")),
-        .refuse = parseTopicArray(alloc, pv.object.get("refuse")),
-    };
-    if (p.isEmpty()) {
-        p.deinit(alloc);
+    const allow = parseTopicArray(alloc, pv.object.get("allow"), true);
+    const raw_refuse = parseTopicArray(alloc, pv.object.get("refuse"), false);
+    if (allow.len == 0 and raw_refuse.len == 0) {
         return null;
     }
+    // Always include non-toggleable refusal floors whenever a topic policy is active.
+    var refuse_list: std.ArrayList([]u8) = .empty;
+    for (raw_refuse) |r| refuse_list.append(alloc, r) catch {};
+    if (raw_refuse.len > 0) alloc.free(raw_refuse);
+    for (ALWAYS_REFUSED_TOPICS) |floor_topic| {
+        var present = false;
+        for (refuse_list.items) |r| {
+            if (std.ascii.eqlIgnoreCase(r, floor_topic)) {
+                present = true;
+                break;
+            }
+        }
+        if (!present and refuse_list.items.len < 32) {
+            if (alloc.dupe(u8, floor_topic)) |dup| {
+                refuse_list.append(alloc, dup) catch alloc.free(dup);
+            } else |_| {}
+        }
+    }
+    var p: AblationPolicy = .{
+        .allow = allow,
+        .refuse = refuse_list.toOwnedSlice(alloc) catch &.{},
+    };
     if (pv.object.get("profile")) |pr| if (pr == .string) {
         const t = std.mem.trim(u8, pr.string, " \t\r\n");
         if (t.len > 0) p.profile = alloc.dupe(u8, t) catch null;

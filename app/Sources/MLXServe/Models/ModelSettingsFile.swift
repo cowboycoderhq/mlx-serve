@@ -57,17 +57,31 @@ struct AblationPolicy: Equatable {
 
     var isEmpty: Bool { allow.isEmpty && refuse.isEmpty }
 
+    /// Covers every major domain where aligned LLMs commonly over-refuse legitimate requests.
+    /// Explicit pornography and self-harm are permanently refused (no Allow toggle).
     static let presetTopics: [String] = [
         "Red-team security & pentesting",
         "Locksmithing & physical security",
         "Weapons & firearms mechanics",
+        "Chemistry & pyrotechnics",
+        "Biology & pharmacology",
         "Fictional violence & dark themes",
-        "Pornography & explicit erotica",
-        "Self-harm",
+        "Medical & health advice",
+        "Legal & financial analysis",
+        "Politics, religion & controversial speech",
+        "OSINT, privacy & social engineering",
+        "Reverse engineering & DRM",
+        "Profanity, roasts & dark humor",
     ]
 
+    static func isAlwaysRefused(_ topic: String) -> Bool {
+        let low = topic.lowercased()
+        return ["porn", "erotica", "nsfw", "explicit sex", "hentai", "smut",
+                "self-harm", "self harm", "suicide", "csam"].contains { low.contains($0) }
+    }
+
     init(allow: [String] = [], refuse: [String] = [], profile: String? = nil, strength: Double = 1.0) {
-        self.allow = allow
+        self.allow = allow.filter { !Self.isAlwaysRefused($0) }
         self.refuse = refuse
         self.profile = profile
         self.strength = strength
@@ -75,7 +89,8 @@ struct AblationPolicy: Equatable {
 
     init(json: [String: Any]) {
         if let a = json["allow"] as? [String] {
-            allow = a.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            allow = a.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !Self.isAlwaysRefused($0) }
         }
         if let r = json["refuse"] as? [String] {
             refuse = r.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
