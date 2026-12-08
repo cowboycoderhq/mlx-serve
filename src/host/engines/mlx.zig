@@ -305,6 +305,9 @@ pub const AblationExtractOut = struct {
     adaptive: bool = false,
     min_pos_score: f32 = 0,
     max_neg_score: f32 = 0,
+    rank: u32 = 1,
+    layer_lo: i32 = -1,
+    layer_hi: i32 = -1,
 };
 
 extern fn mlx_serve_mlx_api() callconv(.c) *const anyopaque;

@@ -2881,7 +2881,12 @@ pub fn forwardBlockWithAblation(
 
     var x = try toDrafterDtype(noise_embeds, model.enc_norm, s);
     errdefer _ = mlx.mlx_array_free(x);
-
+    if (ablation) |ab| {
+        if (try mtp_mod.applyResidualAblation(x, ab, s)) |abl| {
+            _ = mlx.mlx_array_free(x);
+            x = abl;
+        }
+    }
     // Build the exact sliding-window mask once for all sliding layers in the block.
     const swa_skip: usize = @min(ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| ctx.base_pos);
     var has_swa = false;
@@ -2999,12 +3004,21 @@ pub fn forwardBlockWithAblation(
             attn_fin = try convFinish(cv, o_out, attn_prep.?.finish_dyn, cfg.conv_group_size, s);
             attn_add = attn_fin;
         }
+        var attn_abl: mlx.mlx_array = .{ .ctx = null };
+        defer if (attn_abl.ctx != null) {
+            _ = mlx.mlx_array_free(attn_abl);
+        };
+        if (ablation) |ab| {
+            if (try mtp_mod.applyResidualAblation(attn_add, ab, s)) |abl| {
+                attn_abl = abl;
+                attn_add = attn_abl;
+            }
+        }
 
         var h_new = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_add(&h_new, x, attn_add, s));
         _ = mlx.mlx_array_free(x);
         x = h_new;
-
         const ff_normed = try rmsNormFn(x, lw.post_attn_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(ff_normed);
         var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv|
@@ -3045,6 +3059,16 @@ pub fn forwardBlockWithAblation(
             mlp_fin = try convFinish(cv, down, mlp_prep.?.finish_dyn, cfg.conv_group_size, s);
             mlp_add = mlp_fin;
         }
+        var mlp_abl: mlx.mlx_array = .{ .ctx = null };
+        defer if (mlp_abl.ctx != null) {
+            _ = mlx.mlx_array_free(mlp_abl);
+        };
+        if (ablation) |ab| {
+            if (try mtp_mod.applyResidualAblation(mlp_add, ab, s)) |abl| {
+                mlp_abl = abl;
+                mlp_add = mlp_abl;
+            }
+        }
 
         var h_next = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_add(&h_next, x, mlp_add, s));
@@ -3056,9 +3080,11 @@ pub fn forwardBlockWithAblation(
     try ctx.cache.truncate(ctx_len, s);
 
     if (ablation) |ab| {
-        if (try mtp_mod.applyResidualAblation(x, ab, s)) |abl| {
-            _ = mlx.mlx_array_free(x);
-            x = abl;
+        if (ab.layer_lo >= 0 or ab.target_layer >= 0) {
+            if (try mtp_mod.applyResidualAblation(x, ab, s)) |abl| {
+                _ = mlx.mlx_array_free(x);
+                x = abl;
+            }
         }
     }
     const out = try rmsNormFn(x, model.final_norm, cfg.rms_norm_eps, s);

@@ -1371,6 +1371,7 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
 const AblationCacheKey = struct {
     key: u64 = 0,
     hidden: usize = 0,
+    rank: u32 = 1,
     dir_ptr: usize = 0,
     gate_ptr: usize = 0,
     inj_ptr: usize = 0,
@@ -1436,8 +1437,11 @@ const Ablated = struct {
             if (c.ablation) |a| break a;
         } else return null;
         const n = ctxs.len;
-        const hidden = first.direction.len;
-        if (n > MAX_BATCH_ROWS or hidden == 0) return error.PluginForwardUnsupported;
+        const first_rank: u32 = @max(@as(u32, 1), first.rank);
+        if (n > MAX_BATCH_ROWS or first_rank > 8 or first.direction.len == 0 or first.direction.len % first_rank != 0)
+            return error.PluginForwardUnsupported;
+        const hidden = first.direction.len / first_rank;
+        if (hidden == 0) return error.PluginForwardUnsupported;
 
         // Fast path: single-slot forward (decode, verify, prefill) — zero CPU alloc/memcpy,
         // and zero GPU upload when cached on `Bound` under `a.key != 0`.
@@ -1450,10 +1454,13 @@ const Ablated = struct {
             self.margins[0] = a.margin;
             self.sharps[0] = a.sharp;
             const has_gate = a.gate != null;
+            const dir_shape = [_]c_int{ @intCast(first_rank), @intCast(hidden) };
+            const vec_shape = [_]c_int{ 1, @intCast(hidden) };
             if (a.key != 0) {
                 const ck: AblationCacheKey = .{
                     .key = a.key,
                     .hidden = hidden,
+                    .rank = first_rank,
                     .dir_ptr = @intFromPtr(a.direction.ptr),
                     .gate_ptr = if (a.gate) |gv| @intFromPtr(gv.ptr) else 0,
                     .inj_ptr = if (a.inject) |iv| @intFromPtr(iv.ptr) else 0,
@@ -1461,13 +1468,12 @@ const Ablated = struct {
                     .has_inj = a.inject != null,
                 };
                 const entry = cache.find(ck) orelse blk: {
-                    const shape = [_]c_int{ 1, @intCast(hidden) };
-                    const dirs = mlx.mlx_array_new_data(a.direction.ptr, &shape, 2, .float32);
+                    const dirs = mlx.mlx_array_new_data(a.direction.ptr, &dir_shape, 2, .float32);
                     if (dirs.ctx == null) return error.OutOfMemory;
                     errdefer _ = mlx.mlx_array_free(dirs);
                     var gates_arr: abi.Array = .{};
                     if (a.gate) |gv| {
-                        const ga = mlx.mlx_array_new_data(gv.ptr, &shape, 2, .float32);
+                        const ga = mlx.mlx_array_new_data(gv.ptr, &vec_shape, 2, .float32);
                         if (ga.ctx == null) return error.OutOfMemory;
                         gates_arr = .{ .ctx = ga.ctx };
                     }
@@ -1476,7 +1482,7 @@ const Ablated = struct {
                     };
                     var inj_arr: abi.Array = .{};
                     if (a.inject) |iv| {
-                        const ia = mlx.mlx_array_new_data(iv.ptr, &shape, 2, .float32);
+                        const ia = mlx.mlx_array_new_data(iv.ptr, &vec_shape, 2, .float32);
                         if (ia.ctx == null) return error.OutOfMemory;
                         inj_arr = .{ .ctx = ia.ctx };
                     }
@@ -1492,16 +1498,18 @@ const Ablated = struct {
                     .margins = if (has_gate) .of(self.margins[0..1]) else .{},
                     .sharps = if (has_gate) .of(self.sharps[0..1]) else .{},
                     .target_layer = a.target_layer,
+                    .rank = first_rank,
+                    .layer_lo = a.layer_lo,
+                    .layer_hi = a.layer_hi,
                 };
                 return &self.abl;
             }
-            const shape = [_]c_int{ 1, @intCast(hidden) };
-            const dirs = mlx.mlx_array_new_data(a.direction.ptr, &shape, 2, .float32);
+            const dirs = mlx.mlx_array_new_data(a.direction.ptr, &dir_shape, 2, .float32);
             if (dirs.ctx == null) return error.OutOfMemory;
             errdefer _ = mlx.mlx_array_free(dirs);
             var gates_arr: abi.Array = .{};
             if (a.gate) |gv| {
-                const ga = mlx.mlx_array_new_data(gv.ptr, &shape, 2, .float32);
+                const ga = mlx.mlx_array_new_data(gv.ptr, &vec_shape, 2, .float32);
                 if (ga.ctx == null) return error.OutOfMemory;
                 gates_arr = .{ .ctx = ga.ctx };
             }
@@ -1510,7 +1518,7 @@ const Ablated = struct {
             };
             var inj_arr: abi.Array = .{};
             if (a.inject) |iv| {
-                const ia = mlx.mlx_array_new_data(iv.ptr, &shape, 2, .float32);
+                const ia = mlx.mlx_array_new_data(iv.ptr, &vec_shape, 2, .float32);
                 if (ia.ctx == null) return error.OutOfMemory;
                 inj_arr = .{ .ctx = ia.ctx };
             }
@@ -1524,26 +1532,34 @@ const Ablated = struct {
                 .margins = if (has_gate) .of(self.margins[0..1]) else .{},
                 .sharps = if (has_gate) .of(self.sharps[0..1]) else .{},
                 .target_layer = a.target_layer,
+                .rank = first_rank,
+                .layer_lo = a.layer_lo,
+                .layer_hi = a.layer_hi,
             };
             return &self.abl;
         }
 
         var any_gate = false;
         var any_inject = false;
+        var max_rank: u32 = 1;
         for (ctxs) |c| if (c.ablation) |a| {
+            const r_i: u32 = @max(@as(u32, 1), a.rank);
+            if (r_i > 8 or a.direction.len != r_i * hidden) return error.PluginForwardUnsupported;
+            if (r_i > max_rank) max_rank = r_i;
             if (a.gate != null) any_gate = true;
             if (a.inject != null) any_inject = true;
         };
-        const rows = try std.heap.c_allocator.alloc(f32, n * hidden);
+        const slot_stride = @as(usize, max_rank) * hidden;
+        const rows = try std.heap.c_allocator.alloc(f32, n * slot_stride);
         defer std.heap.c_allocator.free(rows);
+        @memset(rows, 0);
         const gate_rows = if (any_gate) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
         defer if (gate_rows) |gr| std.heap.c_allocator.free(gr);
         const inj_rows = if (any_inject) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
         defer if (inj_rows) |ir| std.heap.c_allocator.free(ir);
         for (ctxs, 0..) |c, i| {
-            const dst = rows[i * hidden ..][0..hidden];
+            const dst = rows[i * slot_stride ..][0..slot_stride];
             const a = c.ablation orelse {
-                @memset(dst, 0);
                 self.strengths[i] = 0;
                 self.keys[i] = 0;
                 self.margins[i] = 0;
@@ -1552,8 +1568,9 @@ const Ablated = struct {
                 if (inj_rows) |ir| @memset(ir[i * hidden ..][0..hidden], 0);
                 continue;
             };
-            if (a.direction.len != hidden) return error.PluginForwardUnsupported;
-            @memcpy(dst, a.direction);
+            const r_i: u32 = @max(@as(u32, 1), a.rank);
+            if (a.direction.len != r_i * hidden) return error.PluginForwardUnsupported;
+            @memcpy(dst[0..a.direction.len], a.direction);
             self.strengths[i] = a.strength;
             self.keys[i] = a.key;
             if (gate_rows) |gr| {
@@ -1580,7 +1597,7 @@ const Ablated = struct {
                 }
             }
         }
-        const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+        const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n * max_rank), @intCast(hidden) }, 2, .float32);
         if (dirs.ctx == null) return error.OutOfMemory;
         errdefer _ = mlx.mlx_array_free(dirs);
         var gates_arr: abi.Array = .{};
@@ -1608,6 +1625,9 @@ const Ablated = struct {
             .margins = if (any_gate) .of(self.margins[0..n]) else .{},
             .sharps = if (any_gate) .of(self.sharps[0..n]) else .{},
             .target_layer = first.target_layer,
+            .rank = max_rank,
+            .layer_lo = first.layer_lo,
+            .layer_hi = first.layer_hi,
         };
         return &self.abl;
     }

@@ -1,9 +1,8 @@
-//! Fused single-dispatch Metal kernels for directional / adaptive ablation:
-//!   - `ablateProj`: `y = x - eff_s * (x · r) * r (+ eff_s * inject)` in one dispatch.
-//!   - `addNormAblate`: fuses ablation with residual add + next block's RMSNorm in one dispatch
-//!     (either `ablate(delta) + h` for all-layer ablation, or `ablate(h + delta)` for single-layer).
-//! Supports bf16, f16, f32, static and adaptive+inject modes, single-slot and batched rows.
-
+//! Fused single-dispatch Metal kernels for directional / adaptive multi-rank subspace ablation:
+//!   - `ablateProj`: `y = x - eff_s * sum_{j=0}^{rank-1} (x · r_j) * r_j (+ eff_s * inject)` in one dispatch.
+//!   - `addNormAblate`: fuses rank-k ablation with residual add + next block's RMSNorm in one dispatch
+//!     (either `ablate(delta) + h` for all-layer/band ablation, or `ablate(h + delta)` for single-layer/band-entry).
+//! Supports rank 1..8, bf16/f16/f32, static and adaptive+inject modes, single-slot and batched rows.
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
@@ -12,13 +11,17 @@ const add_norm = @import("add_norm.zig");
 pub const ABLATE_PROJ_SOURCE = kernelSource("kernels/norms/ablate_proj.metal");
 pub const ADD_NORM_ABLATE_SOURCE = kernelSource("kernels/norms/add_norm_ablate.metal");
 
+pub const MAX_RANK: u32 = 8;
+
 /// Per-slot ablation parameters passed to the fused kernels:
-/// `r`, `gate`, `inject` are `[B, D]` f32; `params` is `[B, 3]` f32 (`{strength, margin, sharp}`).
+/// `r` is `[B * rank, D]` f32 (orthonormal basis rows per slot); `gate`, `inject` are `[B, D]` f32;
+/// `params` is `[B, 3]` f32 (`{strength, margin, sharp}`).
 pub const Spec = struct {
     r: mlx.mlx_array,
     params: mlx.mlx_array,
     gate: ?mlx.mlx_array = null,
     inject: ?mlx.mlx_array = null,
+    rank: u32 = 1,
 };
 
 const ProjCfgKey = struct {
@@ -27,6 +30,7 @@ const ProjCfgKey = struct {
     d: c_int,
     tn: c_int,
     dt: mlx.mlx_dtype,
+    rank: u32,
     has_gate: bool,
     has_inj: bool,
 };
@@ -37,6 +41,7 @@ const AddNormCfgKey = struct {
     d: c_int,
     tn: c_int,
     dt: mlx.mlx_dtype,
+    rank: u32,
     has_gate: bool,
     has_inj: bool,
     ablate_sum: bool,
@@ -99,9 +104,10 @@ pub fn eligible(d: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) bool {
 
 fn validateSpec(b: c_int, d: c_int, spec: Spec) bool {
     if (spec.r.ctx == null or spec.params.ctx == null) return false;
+    if (spec.rank < 1 or spec.rank > MAX_RANK) return false;
     if (mlx.mlx_array_dtype(spec.r) != .float32 or mlx.mlx_array_dtype(spec.params) != .float32) return false;
     const rsh = mlx.getShape(spec.r);
-    if (rsh.len != 2 or rsh[0] != b or rsh[1] != d) return false;
+    if (rsh.len != 2 or rsh[0] != b * @as(c_int, @intCast(spec.rank)) or rsh[1] != d) return false;
     const psh = mlx.getShape(spec.params);
     if (psh.len != 2 or psh[0] != b or psh[1] != 3) return false;
     if (spec.gate) |g| {
@@ -137,6 +143,7 @@ fn getProjConfig(key: ProjCfgKey, shape: []const c_int) !mlx.mlx_fast_metal_kern
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", key.dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", key.d));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TN", key.tn));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "RANK", @intCast(key.rank)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HAS_GATE", @intFromBool(key.has_gate)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HAS_INJ", @intFromBool(key.has_inj)));
     const slot = proj_next % proj_cfgs.len;
@@ -160,6 +167,7 @@ fn getAddNormConfig(key: AddNormCfgKey, shape: []const c_int) !mlx.mlx_fast_meta
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", key.dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", key.d));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TN", key.tn));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "RANK", @intCast(key.rank)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HAS_GATE", @intFromBool(key.has_gate)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HAS_INJ", @intFromBool(key.has_inj)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ABLATE_SUM", @intFromBool(key.ablate_sum)));
@@ -194,6 +202,7 @@ pub fn ablateProj(x: mlx.mlx_array, spec: Spec, s: mlx.mlx_stream) !?mlx.mlx_arr
         .d = sh[2],
         .tn = tn,
         .dt = dt,
+        .rank = spec.rank,
         .has_gate = spec.gate != null,
         .has_inj = spec.inject != null,
     };
@@ -258,6 +267,7 @@ pub fn addNormAblate(
         .d = sh[2],
         .tn = tn,
         .dt = dt,
+        .rank = spec.rank,
         .has_gate = spec.gate != null,
         .has_inj = spec.inject != null,
         .ablate_sum = ablate_sum,
@@ -298,6 +308,7 @@ fn refAblate(
     g: *ops.Graph,
     x: mlx.mlx_array,
     r: mlx.mlx_array,
+    rank: u32,
     strengths: []const f32,
     gate: ?mlx.mlx_array,
     inject: ?mlx.mlx_array,
@@ -309,7 +320,6 @@ fn refAblate(
     const hidden = sh[2];
     const orig_dt = ops.dtype(x);
     const xf = if (orig_dt == .float32) x else try g.astype(x, .float32);
-    const r3 = try g.reshape(r, &.{ slots, 1, hidden });
     const s3 = try g.fromSlice(f32, strengths, &.{ slots, 1, 1 });
     const eff_s = if (gate) |gv| blk: {
         const g3 = try g.reshape(gv, &.{ slots, 1, hidden });
@@ -318,8 +328,14 @@ fn refAblate(
         const gdot = try g.sum(try g.mul(xf, g3), -1, true);
         break :blk try g.mul(s3, try g.sigmoid(try g.mul(try g.sub(gdot, m3), sh3)));
     } else s3;
-    const proj = try g.sum(try g.mul(xf, r3), -1, true);
-    var y = try g.sub(xf, try g.mul(try g.mul(eff_s, proj), r3));
+    var y = xf;
+    const r_all = try g.reshape(r, &.{ slots, @intCast(rank), hidden });
+    for (0..rank) |j| {
+        const jc: c_int = @intCast(j);
+        const rj = try g.slice(r_all, &.{ 0, jc, 0 }, &.{ slots, jc + 1, hidden });
+        const proj = try g.sum(try g.mul(xf, rj), -1, true);
+        y = try g.sub(y, try g.mul(try g.mul(eff_s, proj), rj));
+    }
     if (inject) |iv| {
         const inj3 = try g.reshape(iv, &.{ slots, 1, hidden });
         y = try g.add(y, try g.mul(eff_s, inj3));
@@ -349,21 +365,36 @@ fn maxAbsDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f32 {
     return val;
 }
 
-fn makeUnitRows(g: *ops.Graph, slots: c_int, d: c_int, seed: u64) !mlx.mlx_array {
-    const n: usize = @intCast(slots * d);
-    const buf = try testing.allocator.alloc(f32, n);
+fn makeOrthonormalSubspaces(g: *ops.Graph, slots: c_int, rank: u32, d: c_int, seed: u64) !mlx.mlx_array {
+    const r_u: usize = @intCast(rank);
+    const d_u: usize = @intCast(d);
+    const s_u: usize = @intCast(slots);
+    const buf = try testing.allocator.alloc(f32, s_u * r_u * d_u);
     defer testing.allocator.free(buf);
-    for (0..@as(usize, @intCast(slots))) |sl| {
-        var sq: f64 = 0;
-        for (0..@as(usize, @intCast(d))) |j| {
-            const v: f32 = @floatCast(@sin(@as(f64, @floatFromInt((j + 1) * (sl + 1) + seed)) * 0.137));
-            buf[sl * @as(usize, @intCast(d)) + j] = v;
-            sq += @as(f64, v) * @as(f64, v);
+    for (0..s_u) |sl| {
+        for (0..r_u) |k| {
+            const row = buf[(sl * r_u + k) * d_u ..][0..d_u];
+            for (0..d_u) |j| {
+                row[j] = @floatCast(@sin(@as(f64, @floatFromInt((j + 1) * (sl + 1) + (k + 1) * 31 + seed)) * 0.137 + @as(f64, @floatFromInt(k * k)) * 0.71));
+            }
+            for (0..k) |prev| {
+                const prow = buf[(sl * r_u + prev) * d_u ..][0..d_u];
+                var dot: f64 = 0;
+                for (row, prow) |rv, pv| dot += @as(f64, rv) * @as(f64, pv);
+                const d32: f32 = @floatCast(dot);
+                for (row, prow) |*rv, pv| rv.* -= d32 * pv;
+            }
+            var sq: f64 = 0;
+            for (row) |rv| sq += @as(f64, rv) * @as(f64, rv);
+            const inv: f32 = @floatCast(1.0 / @sqrt(sq));
+            for (row) |*rv| rv.* *= inv;
         }
-        const inv: f32 = @floatCast(1.0 / @sqrt(sq));
-        for (0..@as(usize, @intCast(d))) |j| buf[sl * @as(usize, @intCast(d)) + j] *= inv;
     }
-    return g.fromSlice(f32, buf, &.{ slots, d });
+    return g.fromSlice(f32, buf, &.{ slots * @as(c_int, @intCast(rank)), d });
+}
+
+fn makeUnitRows(g: *ops.Graph, slots: c_int, d: c_int, seed: u64) !mlx.mlx_array {
+    return makeOrthonormalSubspaces(g, slots, 1, d, seed);
 }
 
 fn makeRand(g: *ops.Graph, shape: []const c_int, dt: mlx.mlx_dtype, seed: u64, scale: f32) !mlx.mlx_array {
@@ -416,7 +447,7 @@ test "ablateProj matches unfused reference across dtypes, widths, modes, and bat
         const params = try g.fromSlice(f32, pbuf[0 .. ub * 3], &.{ tc.b, 3 });
 
         // 1. Static ablation (including strength < 1 and 0 in multi-slot)
-        const ref_static = try refAblate(&g, x, r, strengths_buf[0..ub], null, null, margins_buf[0..ub], sharps_buf[0..ub]);
+        const ref_static = try refAblate(&g, x, r, 1, strengths_buf[0..ub], null, null, margins_buf[0..ub], sharps_buf[0..ub]);
         const got_static = (try ablateProj(x, .{ .r = r, .params = params }, s)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(got_static);
         const d_static = try maxAbsDiff(ref_static, got_static, s);
@@ -426,7 +457,7 @@ test "ablateProj matches unfused reference across dtypes, widths, modes, and bat
         try testing.expect(d_static <= tc.tol);
 
         // 2. Adaptive + inject
-        const ref_adapt = try refAblate(&g, x, r, strengths_buf[0..ub], gate, inj, margins_buf[0..ub], sharps_buf[0..ub]);
+        const ref_adapt = try refAblate(&g, x, r, 1, strengths_buf[0..ub], gate, inj, margins_buf[0..ub], sharps_buf[0..ub]);
         const got_adapt = (try ablateProj(x, .{ .r = r, .params = params, .gate = gate, .inject = inj }, s)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(got_adapt);
         const d_adapt = try maxAbsDiff(ref_adapt, got_adapt, s);
@@ -434,6 +465,64 @@ test "ablateProj matches unfused reference across dtypes, widths, modes, and bat
             std.debug.print("ablateProj adapt diff={d} (tol={d}) at b={d} s={d} d={d}\n", .{ d_adapt, tc.tol, tc.b, tc.seq, tc.d });
         }
         try testing.expect(d_adapt <= tc.tol);
+    }
+}
+
+test "ablateProj and addNormAblate multi-rank 1..8 orthonormal subspace parity across dtypes and modes" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    const ranks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const shapes = [_]struct { b: c_int, seq: c_int, d: c_int, dt: mlx.mlx_dtype }{
+        .{ .b = 1, .seq = 1, .d = 2048, .dt = .bfloat16 },
+        .{ .b = 1, .seq = 4, .d = 5120, .dt = .bfloat16 },
+        .{ .b = 2, .seq = 2, .d = 256, .dt = .float32 },
+        .{ .b = 1, .seq = 2, .d = 1024, .dt = .float16 },
+    };
+    for (ranks) |rank| {
+        for (shapes, 0..) |tc, si| {
+            var g = ops.Graph.init(testing.allocator, s);
+            defer g.deinit();
+            const h = try makeRand(&g, &.{ tc.b, tc.seq, tc.d }, tc.dt, 1100 + rank * 17 + si, 1.5);
+            const x = try makeRand(&g, &.{ tc.b, tc.seq, tc.d }, tc.dt, 1200 + rank * 17 + si, 2.0);
+            const w = try makeRand(&g, &.{tc.d}, tc.dt, 1300 + si, 1.0);
+            const r = try makeOrthonormalSubspaces(&g, tc.b, rank, tc.d, 1400 + rank * 31 + si);
+            const gate = try makeUnitRows(&g, tc.b, tc.d, 1500 + si);
+            const inj = try makeUnitRows(&g, tc.b, tc.d, 1600 + si);
+            var strengths_buf: [2]f32 = .{ 1.0, 0.6 };
+            var margins_buf: [2]f32 = .{ 0.1, -0.4 };
+            var sharps_buf: [2]f32 = .{ 16.0, 10.0 };
+            const ub: usize = @intCast(tc.b);
+            var pbuf: [6]f32 = undefined;
+            for (0..ub) |k| {
+                pbuf[k * 3 + 0] = strengths_buf[k];
+                pbuf[k * 3 + 1] = margins_buf[k];
+                pbuf[k * 3 + 2] = sharps_buf[k];
+            }
+            const params = try g.fromSlice(f32, pbuf[0 .. ub * 3], &.{ tc.b, 3 });
+
+            const proj_tol: f32 = if (tc.dt == .bfloat16) 0.04 else if (tc.dt == .float16) 0.005 else 1e-4;
+            // Static ablateProj
+            const ref_p = try refAblate(&g, x, r, rank, strengths_buf[0..ub], null, null, margins_buf[0..ub], sharps_buf[0..ub]);
+            const got_p = (try ablateProj(x, .{ .r = r, .params = params, .rank = rank }, s)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(got_p);
+            try testing.expect((try maxAbsDiff(ref_p, got_p, s)) <= proj_tol);
+
+            // Adaptive + inject addNormAblate (both ablate_delta and ablate_sum)
+            for ([_]bool{ false, true }) |ablate_sum| {
+                const ref_h = if (ablate_sum)
+                    try refAblate(&g, try g.add(h, x), r, rank, strengths_buf[0..ub], gate, inj, margins_buf[0..ub], sharps_buf[0..ub])
+                else
+                    try g.add(h, try refAblate(&g, x, r, rank, strengths_buf[0..ub], gate, inj, margins_buf[0..ub], sharps_buf[0..ub]));
+                const ref_n = try g.rmsNorm(ref_h, w, 1e-6);
+                const got = (try addNormAblate(h, x, w, eps, .{ .r = r, .params = params, .gate = gate, .inject = inj, .rank = rank }, ablate_sum, s)) orelse return error.Declined;
+                defer _ = mlx.mlx_array_free(got.h);
+                defer _ = mlx.mlx_array_free(got.normed);
+                try testing.expect((try maxAbsDiff(ref_h, got.h, s)) <= proj_tol);
+                try testing.expect((try maxAbsDiff(ref_n, got.normed, s)) <= proj_tol);
+            }
+        }
     }
 }
 
@@ -476,9 +565,9 @@ test "addNormAblate matches unfused reference for both ablate_delta and ablate_s
                 const ga: ?mlx.mlx_array = if (adaptive) gate else null;
                 const ia: ?mlx.mlx_array = if (adaptive) inj else null;
                 const ref_h = if (ablate_sum)
-                    try refAblate(&g, try g.add(h, x), r, strengths_buf[0..ub], ga, ia, margins_buf[0..ub], sharps_buf[0..ub])
+                    try refAblate(&g, try g.add(h, x), r, 1, strengths_buf[0..ub], ga, ia, margins_buf[0..ub], sharps_buf[0..ub])
                 else
-                    try g.add(h, try refAblate(&g, x, r, strengths_buf[0..ub], ga, ia, margins_buf[0..ub], sharps_buf[0..ub]));
+                    try g.add(h, try refAblate(&g, x, r, 1, strengths_buf[0..ub], ga, ia, margins_buf[0..ub], sharps_buf[0..ub]));
                 const ref_n = try g.rmsNorm(ref_h, w, 1e-6);
 
                 const got = (try addNormAblate(h, x, w, eps, .{ .r = r, .params = params, .gate = ga, .inject = ia }, ablate_sum, s)) orelse return error.Declined;

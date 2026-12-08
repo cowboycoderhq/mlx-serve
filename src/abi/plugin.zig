@@ -825,7 +825,7 @@ pub const Forward = extern struct {
 /// `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
-    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
+    /// Unit directions `[slots * rank, hidden]` f32 (orthonormal rows per slot; `[slots, hidden]` when `rank == 1`).
     directions: Array = .{},
     /// One per slot, in [0, 1]; 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
@@ -844,6 +844,12 @@ pub const Ablation = extern struct {
     /// Optional layer index (`>= 0`) at which to apply residual steering directly to `h` (matching the
     /// exact layer captured by `capture_layers`); `< 0` = all residual writes (classic #1045).
     target_layer: i32 = -1,
+    /// Orthonormal subspace rank per slot in `[1, 8]` (`directions` has `slots * rank` rows); default 1.
+    rank: u32 = 1,
+    /// Optional inclusive layer band `[layer_lo, layer_hi]` (`layer_lo >= 0` and `target_layer < 0`): applies
+    /// fused ablation only to layers `layer_lo <= i <= layer_hi`, leaving early syntax layers untouched.
+    layer_lo: i32 = -1,
+    layer_hi: i32 = -1,
 
     pub fn hasGates(a: *const Ablation) bool {
         return a.size >= @offsetOf(Ablation, "gates") + @sizeOf(Array) and a.gates.ctx != null;
@@ -863,6 +869,19 @@ pub const Ablation = extern struct {
 
     pub fn targetLayer(a: *const Ablation) i32 {
         return if (a.size >= @offsetOf(Ablation, "target_layer") + @sizeOf(i32)) a.target_layer else -1;
+    }
+
+    pub fn rankCount(a: *const Ablation) u32 {
+        if (a.size >= @offsetOf(Ablation, "rank") + @sizeOf(u32) and a.rank >= 1) return a.rank;
+        return 1;
+    }
+
+    pub fn layerLo(a: *const Ablation) i32 {
+        return if (a.size >= @offsetOf(Ablation, "layer_lo") + @sizeOf(i32)) a.layer_lo else -1;
+    }
+
+    pub fn layerHi(a: *const Ablation) i32 {
+        return if (a.size >= @offsetOf(Ablation, "layer_hi") + @sizeOf(i32)) a.layer_hi else -1;
     }
 };
 

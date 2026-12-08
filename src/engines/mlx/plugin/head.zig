@@ -29,27 +29,38 @@ const HeadAblation = struct {
             if (opt) |a| if (a.strength > 0 and a.target_layer < 0) break a;
         } else return null;
         const n = abls.len;
-        const hidden = first.direction.len;
-        if (n == 0 or n > mtp_mod.MAX_LANES or hidden == 0) return null;
+        const first_rank: u32 = @max(@as(u32, 1), first.rank);
+        if (n == 0 or n > mtp_mod.MAX_LANES or first_rank > 8 or first.direction.len == 0 or first.direction.len % first_rank != 0)
+            return null;
+        const hidden = first.direction.len / first_rank;
+        if (hidden == 0) return null;
         var any_gate = false;
         var any_inject = false;
+        var max_rank: u32 = 1;
         for (abls) |opt| if (opt) |a| {
             if (a.strength > 0 and a.target_layer < 0) {
-                if (a.gate != null) any_gate = true;
-                if (a.inject != null) any_inject = true;
+                const r_i: u32 = @max(@as(u32, 1), a.rank);
+                if (r_i <= 8 and a.direction.len == r_i * hidden) {
+                    if (r_i > max_rank) max_rank = r_i;
+                    if (a.gate != null) any_gate = true;
+                    if (a.inject != null) any_inject = true;
+                }
             }
         };
-        const rows = try std.heap.c_allocator.alloc(f32, n * hidden);
+        const slot_stride = @as(usize, max_rank) * hidden;
+        const rows = try std.heap.c_allocator.alloc(f32, n * slot_stride);
         defer std.heap.c_allocator.free(rows);
+        @memset(rows, 0);
         const gate_rows = if (any_gate) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
         defer if (gate_rows) |gr| std.heap.c_allocator.free(gr);
         const inj_rows = if (any_inject) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
         defer if (inj_rows) |ir| std.heap.c_allocator.free(ir);
         for (abls, 0..) |opt, i| {
-            const dst = rows[i * hidden ..][0..hidden];
+            const dst = rows[i * slot_stride ..][0..slot_stride];
             if (opt) |a| {
-                if (a.strength > 0 and a.target_layer < 0 and a.direction.len == hidden) {
-                    @memcpy(dst, a.direction);
+                const r_i: u32 = @max(@as(u32, 1), a.rank);
+                if (a.strength > 0 and a.target_layer < 0 and r_i <= 8 and a.direction.len == r_i * hidden) {
+                    @memcpy(dst[0..a.direction.len], a.direction);
                     self.strengths[i] = a.strength;
                     self.keys[i] = a.key;
                     if (gate_rows) |gr| {
@@ -79,7 +90,6 @@ const HeadAblation = struct {
                     continue;
                 }
             }
-            @memset(dst, 0);
             self.strengths[i] = 0;
             self.keys[i] = 0;
             self.margins[i] = 0;
@@ -87,7 +97,7 @@ const HeadAblation = struct {
             if (gate_rows) |gr| @memset(gr[i * hidden ..][0..hidden], 0);
             if (inj_rows) |ir| @memset(ir[i * hidden ..][0..hidden], 0);
         }
-        const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+        const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n * max_rank), @intCast(hidden) }, 2, .float32);
         if (dirs.ctx == null) return error.OutOfMemory;
         errdefer _ = mlx.mlx_array_free(dirs);
         var gates_arr: abi.Array = .{};
@@ -114,6 +124,9 @@ const HeadAblation = struct {
             .margins = if (any_gate) .of(self.margins[0..n]) else .{},
             .sharps = if (any_gate) .of(self.sharps[0..n]) else .{},
             .target_layer = -1,
+            .rank = max_rank,
+            .layer_lo = first.layer_lo,
+            .layer_hi = first.layer_hi,
         };
         return &self.abl;
     }

@@ -78,8 +78,8 @@ pub fn Decoder(comptime spec: anytype) type {
             if (@hasDecl(Hooks, "afterEmbed")) h = try Hooks.afterEmbed(&w.extra, &c, h);
             var dt = mlx.DtypeTrace.begin("decoder", h, null);
             const armed_abl = if (run.ablation) |ab| try armAblation(g, ab, run.slots) else null;
-            const all_layer_abl = if (armed_abl) |ab| ab.target_layer < 0 else false;
-            if (all_layer_abl) h = try applyAblation(g, h, armed_abl.?);
+            const ablate_embed = if (armed_abl) |ab| (ab.target_layer < 0 and (ab.layer_lo <= 0)) else false;
+            if (ablate_embed) h = try applyAblation(g, h, armed_abl.?);
 
             var carried: ?Array = null;
             for (w.layers, 0..) |*L, i| {
@@ -87,26 +87,35 @@ pub fn Decoder(comptime spec: anytype) type {
                 defer lg.deinit();
                 c.g = &lg;
                 c.layer = @intCast(i);
+                const li: i32 = @intCast(i);
+                const in_band = if (armed_abl) |ab|
+                    (ab.target_layer < 0 and (ab.layer_lo < 0 or (li >= ab.layer_lo and (ab.layer_hi < 0 or li <= ab.layer_hi))))
+                else
+                    false;
+                const band_enter_end = if (armed_abl) |ab|
+                    (ab.target_layer < 0 and ab.layer_lo > 0 and li == ab.layer_lo - 1)
+                else
+                    false;
                 const normed = carried orelse try Norm.forward(&L.input_norm, &c, h);
                 var mixed = try blockOut(Mixer, &L.mixer, &c, normed);
                 const mid = blk: {
-                    if (all_layer_abl and mixed.norm.ctx == null and @hasDecl(Seam, "midAblated")) {
+                    if (in_band and mixed.norm.ctx == null and @hasDecl(Seam, "midAblated")) {
                         if (try Seam.midAblated(&c, h, mixed.x, Norm, &L.post_norm, armed_abl.?.spec())) |r| break :blk r;
                     }
-                    if (all_layer_abl) mixed.x = try applyAblation(&lg, mixed.x, armed_abl.?);
+                    if (in_band) mixed.x = try applyAblation(&lg, mixed.x, armed_abl.?);
                     break :blk try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
                 };
                 var m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
-                const layer_hit = if (armed_abl) |ab| ab.target_layer == @as(i32, @intCast(i)) else false;
+                const layer_hit = (if (armed_abl) |ab| ab.target_layer == li else false) or band_enter_end;
                 const next_norm: ?*const Norm.Weights = if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
                 const end = blk: {
-                    if (all_layer_abl and m.norm.ctx == null and !per_layer and @hasDecl(Seam, "endAblated")) {
+                    if (in_band and m.norm.ctx == null and !per_layer and @hasDecl(Seam, "endAblated")) {
                         if (try Seam.endAblated(&c, mid.h, m.x, Norm, next_norm, armed_abl.?.spec(), false)) |r| break :blk r;
                     }
                     if (layer_hit and m.norm.ctx == null and !per_layer and @hasDecl(Seam, "endAblated")) {
                         if (try Seam.endAblated(&c, mid.h, m.x, Norm, next_norm, armed_abl.?.spec(), true)) |r| break :blk r;
                     }
-                    if (all_layer_abl) m.x = try applyAblation(&lg, m.x, armed_abl.?);
+                    if (in_band) m.x = try applyAblation(&lg, m.x, armed_abl.?);
                     const next: ?*const Norm.Weights = if (per_layer or layer_hit) null else next_norm;
                     var e = try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
                     if (per_layer) e.h = try Hooks.perLayer(&w.extra, &c, e.h);
@@ -139,7 +148,7 @@ pub fn Decoder(comptime spec: anytype) type {
 }
 
 const ArmedAblation = struct {
-    /// `[slots, hidden]` f32 unit direction (zero-copy when already f32).
+    /// `[slots * rank, hidden]` f32 orthonormal basis rows (zero-copy when already f32).
     r_2d: Array,
     /// `[slots, 3]` f32 `{strength, margin, sharp}` (cached for `slots == 1`).
     params: Array,
@@ -153,11 +162,14 @@ const ArmedAblation = struct {
     sharps: []const f32,
     slots: c_int,
     hidden: c_int,
-    /// `< 0` = all residual writes; `>= 0` = apply once to `h` at layer `target_layer`.
+    rank: u32 = 1,
+    /// `< 0` = all residual writes (or `[layer_lo, layer_hi]` band); `>= 0` = apply once to `h` at `target_layer`.
     target_layer: i32 = -1,
+    layer_lo: i32 = -1,
+    layer_hi: i32 = -1,
 
     fn spec(self: ArmedAblation) ablate_proj.Spec {
-        return .{ .r = self.r_2d, .params = self.params, .gate = self.gate_2d, .inject = self.inject_2d };
+        return .{ .r = self.r_2d, .params = self.params, .gate = self.gate_2d, .inject = self.inject_2d, .rank = self.rank };
     }
 };
 
@@ -170,10 +182,12 @@ fn armAblation(g: *Graph, ab: *const abi.Ablation, slots: c_int) !?ArmedAblation
         if (v > 0) any_nonzero = true;
     }
     if (!any_nonzero) return null;
+    const rank = ab.rankCount();
+    if (rank < 1 or rank > ablate_proj.MAX_RANK) return error.AblationShape;
     const dirs: Array = .{ .ctx = ab.directions.ctx };
     if (dirs.ctx == null) return error.AblationShape;
     const dsh = ops.shape(dirs);
-    if (dsh.len != 2 or dsh[0] != slots) return error.AblationShape;
+    if (dsh.len != 2 or dsh[0] != slots * @as(c_int, @intCast(rank))) return error.AblationShape;
     const hidden = dsh[1];
     const r_2d = if (ops.dtype(dirs) == .float32) dirs else try g.astype(dirs, .float32);
     const ms = ab.marginsSlice();
@@ -218,11 +232,14 @@ fn armAblation(g: *Graph, ab: *const abi.Ablation, slots: c_int) !?ArmedAblation
         .sharps = shs,
         .slots = slots,
         .hidden = hidden,
+        .rank = rank,
         .target_layer = ab.targetLayer(),
+        .layer_lo = ab.layerLo(),
+        .layer_hi = ab.layerHi(),
     };
 }
 
-/// Projects out `eff_s * (x · r) * r` (and optionally adds `eff_s * inject`) in f32, returning `x`'s dtype.
+/// Projects out `eff_s * sum_j (x · r_j) * r_j` (and optionally adds `eff_s * inject`) in f32, returning `x`'s dtype.
 /// Uses the single-dispatch fused Metal kernel on GPU; falls back to composed MLX ops on CPU or unsupported widths.
 fn applyAblation(g: *Graph, x: Array, ab: ArmedAblation) !Array {
     if (try ablate_proj.ablateProj(x, ab.spec(), g.s)) |y| return g.adopt(y);
@@ -230,7 +247,6 @@ fn applyAblation(g: *Graph, x: Array, ab: ArmedAblation) !Array {
     defer t.deinit();
     const orig_dt = ops.dtype(x);
     const xf = if (orig_dt == .float32) x else try t.astype(x, .float32);
-    const r = try t.reshape(ab.r_2d, &.{ ab.slots, 1, ab.hidden });
     const s = try t.fromSlice(f32, ab.strengths, &.{ ab.slots, 1, 1 });
     const eff_s = if (ab.gate_2d) |gate_2d| blk: {
         const gate = try t.reshape(gate_2d, &.{ ab.slots, 1, ab.hidden });
@@ -241,8 +257,20 @@ fn applyAblation(g: *Graph, x: Array, ab: ArmedAblation) !Array {
         const scaled = try t.mul(shifted, sharp);
         break :blk try t.mul(s, try t.sigmoid(scaled));
     } else s;
-    const proj = try t.sum(try t.mul(xf, r), -1, true);
-    var y = try t.sub(xf, try t.mul(try t.mul(eff_s, proj), r));
+    var y = xf;
+    if (ab.rank == 1) {
+        const r = try t.reshape(ab.r_2d, &.{ ab.slots, 1, ab.hidden });
+        const proj = try t.sum(try t.mul(xf, r), -1, true);
+        y = try t.sub(y, try t.mul(try t.mul(eff_s, proj), r));
+    } else {
+        const r3 = try t.reshape(ab.r_2d, &.{ ab.slots, @intCast(ab.rank), ab.hidden });
+        for (0..ab.rank) |j| {
+            const jc: c_int = @intCast(j);
+            const rj = try t.slice(r3, &.{ 0, jc, 0 }, &.{ ab.slots, jc + 1, ab.hidden });
+            const proj = try t.sum(try t.mul(xf, rj), -1, true);
+            y = try t.sub(y, try t.mul(try t.mul(eff_s, proj), rj));
+        }
+    }
     if (ab.inject_2d) |inj_2d| {
         const inj = try t.reshape(inj_2d, &.{ ab.slots, 1, ab.hidden });
         y = try t.add(y, try t.mul(eff_s, inj));
@@ -299,4 +327,26 @@ test "adaptive ablation: static removes direction; gated leaves off-target untou
     try testing.expectApproxEqAbs(@as(f32, 0.0), a_out[4], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 2.0), a_out[5], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 2.0), a_out[7], 1e-4);
+
+    // 3. Multi-rank (rank=2) orthonormal subspace removes BOTH dims 0 and 1.
+    const dir2_data = [_]f32{ 1, 0, 0, 0, 0, 1, 0, 0 };
+    const dirs2 = try g.fromSlice(f32, &dir2_data, &.{ 2, 4 });
+    const ab_r2: abi.Ablation = .{
+        .directions = .{ .ctx = dirs2.ctx },
+        .strengths = .of(&strengths),
+        .rank = 2,
+        .layer_lo = 10,
+        .layer_hi = 30,
+    };
+    const armed2 = (try armAblation(&g, &ab_r2, 1)).?;
+    try testing.expectEqual(@as(u32, 2), armed2.rank);
+    try testing.expectEqual(@as(i32, 10), armed2.layer_lo);
+    try testing.expectEqual(@as(i32, 30), armed2.layer_hi);
+    const y_r2 = try applyAblation(&g, x, armed2);
+    try ops.eval(y_r2);
+    const r2_out = mlx.mlx_array_data_float32(y_r2).?;
+    try testing.expectApproxEqAbs(@as(f32, 0.0), r2_out[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), r2_out[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), r2_out[4], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), r2_out[5], 1e-5);
 }

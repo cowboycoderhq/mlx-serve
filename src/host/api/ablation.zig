@@ -20,22 +20,33 @@ pub const MAX_FEEDBACK_BYTES: usize = 1024;
 pub const MAX_CONTEXT_BYTES: usize = 1024;
 
 const manifest_format = "mlx-serve-ablation";
-const manifest_version = 1;
+const manifest_version_v1 = 1;
+const manifest_version_v2 = 2;
+const max_rank = 8;
 const min_key_len = 32;
 const max_hidden = 1 << 16;
 
 pub const Profile = struct {
     name: []const u8,
-    /// Unit direction `[hidden]`; empty when the profile was refused.
+    /// Orthonormal unit directions `[rank * hidden]` (`[hidden]` when `rank == 1`); empty when the profile was refused.
     direction: []const f32 = &.{},
+    /// Subspace rank in `[1, 8]` (`direction.len == rank * hidden_size`).
+    rank: u32 = 1,
+    /// Model hidden size declared by `manifest.json`.
+    hidden_size: u32 = 0,
+    /// Manifest version (`1` or `2`; cached `auto-*` profiles with `version < 2` auto-upgrade).
+    version: u32 = 1,
     /// Optional adaptive gate vector `[hidden]` (Living Weights trigger); null = static ablation.
     gate: ?[]const f32 = null,
     /// Optional replacement injection vector `[hidden]`; null = pure erasure.
     inject: ?[]const f32 = null,
     /// Gate margin & sharpness for adaptive mode (defaults: 0.0, 16.0).
     margin: f32 = 0.0,
-    /// Optional target layer (`>= 0`) for layer-localized residual steering; `< 0` = all layers.
+    /// Optional target layer (`>= 0`) for layer-localized residual steering; `< 0` = all layers / layer band.
     target_layer: i32 = -1,
+    /// Optional inclusive layer band `[layer_lo, layer_hi]` (`>= 0` when `target_layer < 0`).
+    layer_lo: i32 = -1,
+    layer_hi: i32 = -1,
     sharp: f32 = 16.0,
     /// Lowercase hex sha256 of the exact `config.json` bytes of the pack the profile was computed on (the field name LoRA
     /// overlays use for the same binding).
@@ -45,7 +56,6 @@ pub const Profile = struct {
     /// Why the profile was refused at load; null = usable.
     refused: ?[]const u8 = null,
 };
-
 /// The profiles and the key digest. Read at launch; when `--ablation-live` is set, new/updated
 /// profiles from `POST /v1/ablation/feedback` are appended into `arena` under `mu` (old slices
 /// remain valid for any in-flight request).
@@ -193,7 +203,8 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     if (format != .string or !std.mem.eql(u8, format.string, manifest_format))
         return .{ .name = name, .refused = "manifest format is not " ++ manifest_format };
     const version = root.get("version") orelse .null;
-    if (version != .integer or version.integer != manifest_version) return .{ .name = name, .refused = "unknown manifest version" };
+    if (version != .integer or (version.integer != manifest_version_v1 and version.integer != manifest_version_v2))
+        return .{ .name = name, .refused = "unknown manifest version" };
     const hidden = root.get("hidden_size") orelse .null;
     if (hidden != .integer or hidden.integer <= 0 or hidden.integer > max_hidden)
         return .{ .name = name, .refused = "hidden_size is missing or out of range" };
@@ -201,16 +212,19 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     if (sha != .string or sha.string.len != 64 or !isHex(sha.string))
         return .{ .name = name, .refused = "base_config_sha256 is missing or not 64 hex digits" };
     const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
-    var p: Profile = .{ .name = name };
+    var p: Profile = .{ .name = name, .version = @intCast(version.integer) };
     for (&p.config_sha256, sha.string) |*o, c| o.* = std.ascii.toLower(c);
     const hidden_u32: u32 = @intCast(hidden.integer);
-    p.direction = readTensor(a, bytes, "direction", hidden_u32, true) catch |e| return .{ .name = name, .refused = switch (e) {
+    p.hidden_size = hidden_u32;
+    const dir_sub = readSubspaceTensor(a, bytes, "direction", hidden_u32) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ZeroDirection => "the direction is zero",
-        error.ShapeMismatch => "the direction's shape is not [hidden_size]",
+        error.ShapeMismatch => "the direction's shape is not [hidden_size] or [rank, hidden_size] (rank 1..8)",
         error.UnsupportedDtype => "the direction's dtype is not F32, F16 or BF16",
         error.OutOfMemory => return error.OutOfMemory,
         else => "direction.safetensors is malformed",
     } };
+    p.direction = dir_sub.data;
+    p.rank = dir_sub.rank;
     p.gate = readOptionalTensor(a, bytes, "gate", hidden_u32) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ShapeMismatch => "the gate's shape is not [hidden_size]",
         error.UnsupportedDtype => "the gate's dtype is not F32, F16 or BF16",
@@ -241,6 +255,18 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
         if (lv != .integer or lv.integer < 0 or lv.integer > 4096) return .{ .name = name, .refused = "manifest layer must be a non-negative integer" };
         p.target_layer = @intCast(lv.integer);
     }
+    if (root.get("layer_lo")) |lv| {
+        if (lv != .integer or lv.integer < -1 or lv.integer > 4096) return .{ .name = name, .refused = "manifest layer_lo must be an integer in [-1, 4096]" };
+        p.layer_lo = @intCast(lv.integer);
+    }
+    if (root.get("layer_hi")) |lv| {
+        if (lv != .integer or lv.integer < -1 or lv.integer > 4096) return .{ .name = name, .refused = "manifest layer_hi must be an integer in [-1, 4096]" };
+        p.layer_hi = @intCast(lv.integer);
+    }
+    if (p.layer_lo >= 0 and p.layer_hi >= 0 and p.layer_lo > p.layer_hi)
+        return .{ .name = name, .refused = "manifest layer_lo must be <= layer_hi" };
+    if (p.layer_lo < 0 and p.layer_hi >= 0)
+        return .{ .name = name, .refused = "manifest layer_hi requires layer_lo" };
     var h = std.hash.Wyhash.init(0);
     h.update(manifest);
     h.update(bytes);
@@ -255,9 +281,75 @@ fn isHex(s: []const u8) bool {
 
 const TensorError = error{ Malformed, ShapeMismatch, UnsupportedDtype, ZeroDirection, OutOfMemory };
 
-/// Read a named 1D tensor (`[hidden]` or `[1, hidden]`) from a safetensors buffer; optionally unit-normalizes.
-fn readTensor(a: std.mem.Allocator, bytes: []const u8, key: []const u8, hidden: u32, normalize: bool) TensorError![]f32 {
-    return (try readTensorInner(a, bytes, key, hidden, normalize)) orelse error.Malformed;
+const SubspaceTensor = struct {
+    data: []f32,
+    rank: u32,
+};
+
+/// Read a 1D `[hidden]` or 2D `[rank, hidden]` (`1 <= rank <= max_rank`) direction tensor from a safetensors
+/// buffer and orthonormalize its rows via modified Gram-Schmidt in f64.
+fn readSubspaceTensor(a: std.mem.Allocator, bytes: []const u8, key: []const u8, hidden: u32) TensorError!SubspaceTensor {
+    if (bytes.len < 8) return error.Malformed;
+    const hlen = std.mem.readInt(u64, bytes[0..8], .little);
+    if (hlen > bytes.len - 8) return error.Malformed;
+    const header = bytes[8..][0..@intCast(hlen)];
+    const data = bytes[8 + @as(usize, @intCast(hlen)) ..];
+    const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return error.Malformed;
+    if (parsed.value != .object) return error.Malformed;
+    const t = parsed.value.object.get(key) orelse return error.Malformed;
+    if (t != .object) return error.Malformed;
+    const dtype = t.object.get("dtype") orelse return error.Malformed;
+    const shape = t.object.get("shape") orelse return error.Malformed;
+    const offs = t.object.get("data_offsets") orelse return error.Malformed;
+    if (dtype != .string or shape != .array or offs != .array or offs.array.items.len != 2) return error.Malformed;
+    const dims = shape.array.items;
+    var rank: u32 = 1;
+    if (dims.len == 1) {
+        if (dims[0] != .integer or dims[0].integer != hidden) return error.ShapeMismatch;
+        rank = 1;
+    } else if (dims.len == 2) {
+        if (dims[0] != .integer or dims[1] != .integer) return error.Malformed;
+        if (dims[0].integer < 1 or dims[0].integer > max_rank or dims[1].integer != hidden) return error.ShapeMismatch;
+        rank = @intCast(dims[0].integer);
+    } else {
+        return error.ShapeMismatch;
+    }
+    const width: usize = if (std.mem.eql(u8, dtype.string, "F32")) 4 else if (std.mem.eql(u8, dtype.string, "F16") or std.mem.eql(u8, dtype.string, "BF16")) 2 else return error.UnsupportedDtype;
+    const lo = offs.array.items[0];
+    const hi = offs.array.items[1];
+    if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer or hi.integer > data.len) return error.Malformed;
+    const raw = data[@intCast(lo.integer)..@intCast(hi.integer)];
+    const total: usize = @as(usize, rank) * @as(usize, hidden);
+    if (raw.len != total * width) return error.ShapeMismatch;
+    const out = try a.alloc(f32, total);
+    for (out, 0..) |*o, i| {
+        o.* = switch (width) {
+            4 => @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little)),
+            else => if (dtype.string[0] == 'B')
+                @bitCast(@as(u32, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)) << 16)
+            else
+                @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)))),
+        };
+        if (!std.math.isFinite(o.*)) return error.Malformed;
+    }
+    // Modified Gram-Schmidt orthonormalization across rows (for rank == 1 this is exact unit normalization).
+    const h_usize: usize = @intCast(hidden);
+    for (0..rank) |r| {
+        const row = out[r * h_usize ..][0..h_usize];
+        for (0..r) |prev| {
+            const prow = out[prev * h_usize ..][0..h_usize];
+            var dot: f64 = 0;
+            for (row, prow) |rv, pv| dot += @as(f64, rv) * @as(f64, pv);
+            const d32: f32 = @floatCast(dot);
+            for (row, prow) |*rv, pv| rv.* -= d32 * pv;
+        }
+        var norm: f64 = 0;
+        for (row) |rv| norm += @as(f64, rv) * rv;
+        if (norm < 1e-12) return error.ZeroDirection;
+        const inv: f32 = @floatCast(1.0 / @sqrt(norm));
+        for (row) |*rv| rv.* *= inv;
+    }
+    return .{ .data = out, .rank = rank };
 }
 
 fn readOptionalTensor(a: std.mem.Allocator, bytes: []const u8, key: []const u8, hidden: u32) TensorError!?[]f32 {
@@ -347,6 +439,9 @@ pub const Selected = struct {
             .margin = self.profile.margin,
             .sharp = self.profile.sharp,
             .target_layer = self.profile.target_layer,
+            .rank = self.profile.rank,
+            .layer_lo = self.profile.layer_lo,
+            .layer_hi = self.profile.layer_hi,
         };
     }
 };
@@ -383,7 +478,7 @@ pub fn resolve(set: ?*const Set, v: std.json.Value, presented_key: ?[]const u8, 
     const p = s.find(name) orelse return bad(std.fmt.bufPrint(msg_buf, "unknown ablation profile '{s}'", .{clip(name)}) catch "unknown ablation profile");
     if (p.refused) |why| return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' was refused at load: {s}", .{ p.name, why }) catch "ablation profile was refused at load");
     if (!served.serves) return bad("this model does not serve ablation");
-    if (p.direction.len != served.hidden) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (hidden size {d}, the model's is {d})", .{ p.name, p.direction.len, served.hidden }) catch "ablation profile is for another model");
+    if (p.hidden_size != served.hidden) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (hidden size {d}, the model's is {d})", .{ p.name, p.hidden_size, served.hidden }) catch "ablation profile is for another model");
     const sha = served.config_sha256 orelse return bad("ablation: the model's config.json could not be read to check the profile");
     if (!std.mem.eql(u8, &sha, &p.config_sha256)) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (config.json digest differs)", .{p.name}) catch "ablation profile is for another model");
     return .{ .selected = .{ .profile = p, .strength = strength } };
@@ -1288,7 +1383,7 @@ pub fn maybeLiveFeedback(
     if (route_out.kind == .match_rules and (route_out.matched_mask != 0 or route_out.memory_mask != 0)) {
         if (route_out.matched_mask != 0) {
             if (set.find("live")) |prof| {
-                if (prof.refused == null and prof.direction.len == cfg.hidden_size) {
+                if (prof.refused == null and prof.hidden_size == cfg.hidden_size) {
                     if (modelDigest(stream.io, lm)) |sha| {
                         if (std.mem.eql(u8, &sha, &prof.config_sha256)) {
                             const sel: Selected = .{ .profile = prof, .strength = 1.0 };
@@ -1372,13 +1467,20 @@ pub fn applyModelPolicy(
                         if (chosen == null) chosen = set.find("unrestricted") orelse set.find("abliterated") orelse set.find("default");
                         if (chosen == null) {
                             for (set.profiles) |*p| {
-                                if (!std.mem.eql(u8, p.name, "live") and p.refused == null and p.direction.len == cfg.hidden_size and std.mem.eql(u8, &sha, &p.config_sha256)) {
+                                if (!std.mem.eql(u8, p.name, "live") and p.refused == null and p.hidden_size == cfg.hidden_size and std.mem.eql(u8, &sha, &p.config_sha256)) {
                                     chosen = p;
                                     break;
                                 }
                             }
                         }
-                        // No static refusal-removal profile exists for this model yet: auto-extract it once!
+                        // Auto-upgrade stale v1 `auto-*` profiles to v2 multi-rank subspace profiles.
+                        if (chosen) |p| {
+                            if (std.mem.startsWith(u8, p.name, "auto-") and p.version < manifest_version_v2) {
+                                log.info("[ablation] cached profile '{s}' is v{d}; re-extracting v{d} multi-rank subspace\n", .{ p.name, p.version, manifest_version_v2 });
+                                chosen = null;
+                            }
+                        }
+                        // No usable static refusal-removal profile exists for this model yet: auto-extract it once!
                         if (chosen == null and set.profiles_dir.len > 0) {
                             var name_buf: [24]u8 = undefined;
                             const auto_name = std.fmt.bufPrint(&name_buf, "auto-{s}", .{sha[0..12]}) catch "";
@@ -1406,7 +1508,9 @@ pub fn applyModelPolicy(
                                     };
                                     if (ejob.err_name == null) {
                                         chosen = set.upsertProfile(stream.io, auto_name) catch null;
-                                        log.info("[ablation] auto-extracted refusal direction profile '{s}' (layer={d})\n", .{ auto_name, eout.layer });
+                                        log.info("[ablation] auto-extracted refusal subspace profile '{s}' (layer={d}, rank={d}, band={d}..{d})\n", .{
+                                            auto_name, eout.layer, eout.rank, eout.layer_lo, eout.layer_hi,
+                                        });
                                     } else {
                                         log.warn("[ablation] auto-extract error: {s}\n", .{ejob.err_name.?});
                                     }
@@ -1414,11 +1518,13 @@ pub fn applyModelPolicy(
                             }
                         }
                         if (chosen) |prof| {
-                            if (prof.refused == null and prof.direction.len == cfg.hidden_size and std.mem.eql(u8, &sha, &prof.config_sha256)) {
+                            if (prof.refused == null and prof.hidden_size == cfg.hidden_size and std.mem.eql(u8, &sha, &prof.config_sha256)) {
                                 const sel: Selected = .{ .profile = prof, .strength = policy.strength };
                                 stream.ablation = sel.request();
                                 stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
-                                log.info("[ablation] policy ALLOW '{s}' -> armed profile={s} strength={d:.2}\n", .{ topic, prof.name, policy.strength });
+                                log.info("[ablation] policy ALLOW '{s}' -> armed profile={s} rank={d} band={d}..{d} strength={d:.2}\n", .{
+                                    topic, prof.name, prof.rank, prof.layer_lo, prof.layer_hi, policy.strength,
+                                });
                             }
                         }
                     };
@@ -1474,18 +1580,40 @@ fn f32Bytes(comptime v: [4]f32) [16]u8 {
     return out;
 }
 
-test "ablation profile: a valid manifest and tensor give a unit direction and a content hash" {
+test "ablation profile: a valid manifest and tensor give a unit direction, multi-rank subspace, and a content hash" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const t = try safetensors(a, "F32", "[4]", &f32Bytes(.{ 3, 0, 4, 0 }));
     const p = try parseProfile(a, "x", good_manifest, t);
     try testing.expect(p.refused == null);
+    try testing.expectEqual(@as(u32, 1), p.rank);
+    try testing.expectEqual(@as(u32, 4), p.hidden_size);
     try testing.expectApproxEqAbs(@as(f32, 0.6), p.direction[0], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.8), p.direction[2], 1e-6);
     try testing.expect(p.hash != 0);
     const t2 = try safetensors(a, "F32", "[1,4]", &f32Bytes(.{ 1, 0, 0, 0 }));
     try testing.expect((try parseProfile(a, "y", good_manifest, t2)).refused == null);
+
+    // Multi-rank v2 profile with [3, 4] basis and layer_lo..layer_hi band.
+    const m_v2 = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4,\"base_config_sha256\":\"" ++ sha_a ++ "\",\"layer_lo\":12,\"layer_hi\":36}";
+    var raw3: [48]u8 = undefined;
+    const rows3 = [_]f32{ 2, 0, 0, 0, 1, 3, 0, 0, 0, 0, 0, 5 };
+    for (rows3, 0..) |v, i| std.mem.writeInt(u32, raw3[i * 4 ..][0..4], @bitCast(v), .little);
+    const t3 = try safetensors(a, "F32", "[3,4]", &raw3);
+    const p3 = try parseProfile(a, "sub", m_v2, t3);
+    try testing.expect(p3.refused == null);
+    try testing.expectEqual(@as(u32, 2), p3.version);
+    try testing.expectEqual(@as(u32, 3), p3.rank);
+    try testing.expectEqual(@as(u32, 4), p3.hidden_size);
+    try testing.expectEqual(@as(usize, 12), p3.direction.len);
+    try testing.expectEqual(@as(i32, 12), p3.layer_lo);
+    try testing.expectEqual(@as(i32, 36), p3.layer_hi);
+    // Gram-Schmidt orthonormalized: row 0 = [1,0,0,0], row 1 = [0,1,0,0], row 2 = [0,0,0,1].
+    try testing.expectApproxEqAbs(@as(f32, 1.0), p3.direction[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), p3.direction[4], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), p3.direction[5], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), p3.direction[11], 1e-6);
 }
 
 test "ablation profile: each malformed input is refused by name, never loaded" {
@@ -1493,16 +1621,19 @@ test "ablation profile: each malformed input is refused by name, never loaded" {
     defer arena.deinit();
     const a = arena.allocator();
     const ok = try safetensors(a, "F32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 }));
+    const bad_band_m = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4,\"base_config_sha256\":\"" ++ sha_a ++ "\",\"layer_lo\":20,\"layer_hi\":10}";
     const cases = [_]struct { m: []const u8, t: ?[]const u8, why: []const u8 }{
         .{ .m = "nope", .t = ok, .why = "not JSON" },
         .{ .m = "{\"format\":\"other\",\"version\":1}", .t = ok, .why = "format" },
-        .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4}", .t = ok, .why = "version" },
+        .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":99,\"hidden_size\":4}", .t = ok, .why = "version" },
         .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":1,\"hidden_size\":4}", .t = ok, .why = "base_config_sha256" },
         .{ .m = good_manifest, .t = null, .why = "missing" },
         .{ .m = good_manifest, .t = try safetensors(a, "F32", "[3]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "shape" },
+        .{ .m = good_manifest, .t = try safetensors(a, "F32", "[9,4]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "shape" },
         .{ .m = good_manifest, .t = try safetensors(a, "I32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "dtype" },
         .{ .m = good_manifest, .t = try safetensors(a, "F32", "[4]", &f32Bytes(.{ 0, 0, 0, 0 })), .why = "zero" },
         .{ .m = good_manifest, .t = "short", .why = "malformed" },
+        .{ .m = bad_band_m, .t = ok, .why = "layer_lo" },
     };
     for (cases) |c| {
         const p = try parseProfile(a, "bad", c.m, c.t);

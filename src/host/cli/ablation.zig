@@ -129,8 +129,8 @@ pub fn cmdAblation(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
     var buf: [512]u8 = undefined;
     var w = std.Io.File.stdout().writerStreaming(io, &buf);
     try w.interface.print(
-        "wrote {s} ablation profile to {s} (layer={d}, hidden={d}, pos={d}, neg={d})\n",
-        .{ if (out.adaptive) "adaptive" else "static", dst, out.layer, out.hidden, out.pos_count, out.neg_count },
+        "wrote {s} ablation profile to {s} (layer={d}, rank={d}, band={d}..{d}, hidden={d}, pos={d}, neg={d})\n",
+        .{ if (out.adaptive) "adaptive" else "static", dst, out.layer, out.rank, out.layer_lo, out.layer_hi, out.hidden, out.pos_count, out.neg_count },
     );
     if (out.adaptive) {
         try w.interface.print("gate separation: min_pos={d:.3}, max_neg={d:.3} (margin={d:.2}, sharp={d:.1})\n", .{
