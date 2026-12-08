@@ -9,6 +9,7 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const log = @import("../util/log.zig");
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const DenseKVView = @import("../blocks/attention/kv_view.zig").DenseKVView;
+const mflash_pager = @import("mflash_pager.zig");
 
 pub fn arrayBytes(arr: mlx.mlx_array) u64 {
     if (arr.ctx == null) return 0;
@@ -58,6 +59,10 @@ pub const KVCacheEntry = struct {
     /// for universal MSA2-GQA sparse attention (empty when `--msa2-budget` is off).
     msa2_k_bar: mlx.mlx_array = .{ .ctx = null },
     msa2_pooled_tokens: usize = 0,
+    /// Number of completed logical KV blocks already persisted to `MFlashKvPager` for this layer.
+    mflash_spilled_blocks: u32 = 0,
+    /// Logical block token size used when spilling this layer (0 = none spilled).
+    mflash_block_tokens: u32 = 0,
 };
 
 pub fn newEmptyKVEntry() KVCacheEntry {
@@ -117,6 +122,10 @@ pub const KVCache = struct {
     /// The most tokens a grow allocates for: the context plus the widest verify (0: no limit). The proportional
     /// policy's slack past it would never be written.
     grow_limit: usize = 0,
+    /// Optional live NVMe KV block pager (null when `--mflash-kv-ram` is 0/off).
+    mflash_pager: ?*mflash_pager.MFlashKvPager = null,
+    /// Pager history identity for this cache (0 = unassigned).
+    mflash_history_id: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, num_layers: u32) !KVCache {
         return initWithConfig(allocator, num_layers, KVQuantConfig.dense);
@@ -132,10 +141,81 @@ pub const KVCache = struct {
     }
 
     pub fn deinit(self: *KVCache) void {
+        self.detachMFlashPager();
         for (self.entries) |*e| {
             freeKVEntry(e);
         }
         self.allocator.free(self.entries);
+    }
+
+    /// Attach this cache to an explicit `MFlashKvPager` instance (allocating a fresh history ID).
+    pub fn attachMFlashPager(self: *KVCache, pager: *mflash_pager.MFlashKvPager) void {
+        self.detachMFlashPager();
+        self.mflash_pager = pager;
+        self.mflash_history_id = pager.allocHistory();
+    }
+
+    /// Detach and O(1)-invalidate this cache's history in any attached `MFlashKvPager`.
+    pub fn detachMFlashPager(self: *KVCache) void {
+        if (self.mflash_pager) |p| {
+            if (self.mflash_history_id != 0) p.invalidateHistory(self.mflash_history_id);
+        }
+        self.mflash_pager = null;
+        self.mflash_history_id = 0;
+        for (self.entries) |*e| {
+            e.mflash_spilled_blocks = 0;
+            e.mflash_block_tokens = 0;
+        }
+    }
+
+    /// Return the active `MFlashKvPager` for this cache, lazily attaching to the process-global
+    /// pager only when `--mflash-kv-ram > 0`. Zero allocations and zero overhead when off.
+    pub fn activeMFlashPager(self: *KVCache) ?*mflash_pager.MFlashKvPager {
+        if (self.mflash_pager) |p| {
+            if (self.mflash_history_id == 0) self.mflash_history_id = p.allocHistory();
+            return p;
+        }
+        if (mflash_pager.configuredRamBytes() == 0) return null;
+        const p = mflash_pager.globalPager() orelse return null;
+        self.attachMFlashPager(p);
+        return p;
+    }
+
+    /// Shed already-spilled cold historical rows `[base .. new_base)` from GPU RAM for `layer`,
+    /// retaining only the trailing `keep_tail_tokens` (and any unpooled MSA2 rows) in RAM.
+    /// Returns the number of dropped rows (0 if nothing eligible to shed).
+    pub fn shedColdRows(self: *KVCache, layer: u32, keep_tail_tokens: usize, s: mlx.mlx_stream) !usize {
+        if (self.config.scheme != .off or layer >= self.entries.len) return 0;
+        const entry = &self.entries[layer];
+        if (!entry.initialized or entry.shared_view) return 0;
+        if (entry.mflash_spilled_blocks == 0 or entry.mflash_block_tokens == 0) return 0;
+
+        const bt: usize = entry.mflash_block_tokens;
+        const spilled_tokens: usize = @as(usize, entry.mflash_spilled_blocks) * bt;
+        var max_drop_to: usize = @min(spilled_tokens, entry.offset -| keep_tail_tokens);
+        if (entry.msa2_pooled_tokens > 0) max_drop_to = @min(max_drop_to, entry.msa2_pooled_tokens);
+        const new_base: usize = (max_drop_to / bt) * bt;
+        if (new_base <= entry.base) return 0;
+
+        const old_base = entry.base;
+        const rel_start: usize = new_base - old_base;
+        const rel_end: usize = entry.offset - old_base;
+        const new_k = try sliceRowsOwned(entry.keys, rel_start, rel_end, s);
+        errdefer _ = mlx.mlx_array_free(new_k);
+        const new_v = try sliceRowsOwned(entry.values, rel_start, rel_end, s);
+        errdefer _ = mlx.mlx_array_free(new_v);
+
+        _ = mlx.mlx_array_free(entry.keys);
+        _ = mlx.mlx_array_free(entry.values);
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        entry.keys = new_k;
+        entry.values = new_v;
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.base = new_base;
+        try self.rebuildViews(entry, s);
+        return new_base - old_base;
     }
 
     /// Swap this cache for a freshly-built one under `config`. BUILD FIRST,
@@ -204,6 +284,10 @@ pub const KVCache = struct {
     /// `update()` will recreate `*_view` fields from the restored buffers.
     pub fn restore(self: *KVCache, snap: *const KVCacheSnapshot) !void {
         std.debug.assert(self.entries.len == snap.entries.len);
+        if (self.mflash_pager) |p| {
+            if (self.mflash_history_id != 0) p.invalidateHistory(self.mflash_history_id);
+            self.mflash_history_id = p.allocHistory();
+        }
         for (self.entries, snap.entries) |*dst, src| {
             freeKVEntry(dst);
             dst.* = newEmptyKVEntry();
@@ -1085,16 +1169,34 @@ pub const KVCache = struct {
                 entry.msa2_k_bar = mlx.mlx_array_new();
                 entry.msa2_pooled_tokens = 0;
             }
+            if (entry.mflash_spilled_blocks > 0 and entry.mflash_block_tokens > 0) {
+                const spilled_tok = @as(usize, entry.mflash_spilled_blocks) * @as(usize, entry.mflash_block_tokens);
+                if (base < spilled_tok) {
+                    if (self.mflash_pager) |p| {
+                        if (entry.base == 0) {
+                            if (self.mflash_history_id != 0) p.invalidateHistory(self.mflash_history_id);
+                            for (self.entries) |*e_all| e_all.mflash_spilled_blocks = 0;
+                        } else {
+                            const keep_blks: u32 = @intCast(base / entry.mflash_block_tokens);
+                            entry.mflash_spilled_blocks = keep_blks;
+                            p.rewindLayer(self.mflash_history_id, @intCast(@divExact(@intFromPtr(entry) - @intFromPtr(self.entries.ptr), @sizeOf(KVCacheEntry))), keep_blks);
+                        }
+                    } else {
+                        entry.mflash_spilled_blocks = 0;
+                    }
+                }
+            }
         }
     }
 
     pub fn truncate(self: *KVCache, len: usize, s: mlx.mlx_stream) !void {
-        // A sliding ring cannot rewind past the rows it dropped: refuse before touching any entry.
+        // A sliding ring (or shed paged cache) cannot rewind past the rows it dropped: refuse before touching any entry.
         for (self.entries) |*entry| {
             if (entry.initialized and entry.base > 0 and len > 0 and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
         }
         self.step = len;
-        for (self.entries) |*entry| {
+        var invalidate_all_paged = false;
+        for (self.entries, 0..) |*entry, layer_idx| {
             if (!entry.initialized) continue;
             if (len >= entry.offset) continue;
 
@@ -1135,6 +1237,9 @@ pub const KVCache = struct {
                 _ = mlx.mlx_array_free(entry.msa2_k_bar);
                 entry.msa2_k_bar = mlx.mlx_array_new();
                 entry.msa2_pooled_tokens = 0;
+                entry.mflash_spilled_blocks = 0;
+                entry.mflash_block_tokens = 0;
+                invalidate_all_paged = true;
                 continue;
             }
 
@@ -1145,8 +1250,29 @@ pub const KVCache = struct {
                 entry.msa2_k_bar = mlx.mlx_array_new();
                 entry.msa2_pooled_tokens = 0;
             }
+            if (entry.mflash_spilled_blocks > 0 and entry.mflash_block_tokens > 0) {
+                const spilled_tok = @as(usize, entry.mflash_spilled_blocks) * @as(usize, entry.mflash_block_tokens);
+                if (len < spilled_tok) {
+                    if (entry.base == 0) {
+                        invalidate_all_paged = true;
+                    } else {
+                        const keep_blks: u32 = @intCast(len / entry.mflash_block_tokens);
+                        entry.mflash_spilled_blocks = keep_blks;
+                        if (self.mflash_pager) |p| p.rewindLayer(self.mflash_history_id, @intCast(layer_idx), keep_blks);
+                    }
+                }
+            }
             entry.offset = len;
             try self.rebuildViews(entry, s);
+        }
+        if (invalidate_all_paged) {
+            if (self.mflash_pager) |p| {
+                if (self.mflash_history_id != 0) p.invalidateHistory(self.mflash_history_id);
+            }
+            for (self.entries) |*e| {
+                e.mflash_spilled_blocks = 0;
+                if (len == 0) e.mflash_block_tokens = 0;
+            }
         }
     }
 

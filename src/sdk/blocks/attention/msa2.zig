@@ -17,6 +17,7 @@ const ops = @import("../../../mlx/ops.zig");
 const env = @import("../../../env.zig");
 const sparse_select = @import("sparse_block/select.zig");
 const sparse_decode = @import("sparse_block/decode.zig");
+const mflash_pager = @import("../../kv/mflash_pager.zig");
 /// MFlashKV 4 KiB SSD page size in bytes.
 pub const MFLASH_PAGE_BYTES: u32 = 4096;
 
@@ -954,6 +955,16 @@ pub fn universalBudget() u32 {
 pub const Msa2KeyIndexSlot = struct {
     k_bar: *mlx.mlx_array,
     pooled_tokens: *usize,
+    /// Optional live NVMe KV block pager (null when `--mflash-kv-ram` is 0/off).
+    pager: ?*mflash_pager.MFlashKvPager = null,
+    history_id: u32 = 0,
+    layer: u16 = 0,
+    spilled_blocks: ?*u32 = null,
+    block_tokens_out: ?*u32 = null,
+    /// Absolute token offset of row 0 in `k`/`v` (nonzero after `KVCache.shedColdRows`).
+    kv_base_tokens: usize = 0,
+    /// Logical total KV token count (0 infers `kv_base_tokens + k.shape[2]`).
+    total_kv_tokens: usize = 0,
 };
 
 /// Compute 4x norm-saliency Softmax Pool over a key slice `[B, H_kv, len, D]` and return
@@ -1037,11 +1048,16 @@ pub fn gqaSparseAttentionWithCache(
     const s_q = qsh[2];
     const d = qsh[3];
     const h_kv = ksh[1];
-    const l_kv = ksh[2];
+    const k_local_len = ksh[2];
     const d_v = vsh[3];
-    if (ksh[0] != b or vsh[0] != b or vsh[1] != h_kv or vsh[2] != l_kv or ksh[3] != d) {
+    if (ksh[0] != b or vsh[0] != b or vsh[1] != h_kv or vsh[2] != k_local_len or ksh[3] != d) {
         return error.ShapeMismatch;
     }
+    const kv_base: usize = if (index_slot) |sl| sl.kv_base_tokens else 0;
+    const l_kv: c_int = if (index_slot) |sl|
+        (if (sl.total_kv_tokens > 0) @intCast(sl.total_kv_tokens) else k_local_len + @as(c_int, @intCast(kv_base)))
+    else
+        k_local_len;
     if (h_kv <= 0 or @mod(h_q, h_kv) != 0) return error.ShapeMismatch;
     if (block_size == 0 or pool_stride == 0 or block_size % pool_stride != 0) return error.InvalidConfig;
 
@@ -1092,8 +1108,10 @@ pub fn gqaSparseAttentionWithCache(
             // Fast path (15 of every 16 decode tokens): zero pooling, zero copy.
             k_bar_full = slot.k_bar.*;
         } else if (cache_usable) {
-            // Incremental append: pool ONLY newly completed blocks.
-            const k_delta = try sc.sliceAxis(k, 2, @intCast(prev_tok), full_len);
+            // Incremental append: pool ONLY newly completed blocks (honoring `kv_base` if cold rows were shed).
+            const rel_start: c_int = @intCast(prev_tok - kv_base);
+            const rel_end: c_int = @intCast(full_len_usize - kv_base);
+            const k_delta = try sc.sliceAxis(k, 2, rel_start, rel_end);
             const delta_bar = try poolKeySlice(&sc, k_delta, ps);
             const merged = try sc.concat(&.{ slot.k_bar.*, delta_bar }, 2);
             try mlx.check(mlx.mlx_array_set(slot.k_bar, merged));
@@ -1101,7 +1119,7 @@ pub fn gqaSparseAttentionWithCache(
             k_bar_full = merged;
         } else {
             // Cold build: pool all complete blocks once and persist in native dtype.
-            const k_all_blk = try sc.sliceAxis(k, 2, 0, full_len);
+            const k_all_blk = try sc.sliceAxis(k, 2, 0, @intCast(full_len_usize - kv_base));
             const fresh = try poolKeySlice(&sc, k_all_blk, ps);
             try mlx.check(mlx.mlx_array_set(slot.k_bar, fresh));
             slot.pooled_tokens.* = full_len_usize;
@@ -1148,6 +1166,64 @@ pub fn gqaSparseAttentionWithCache(
         const bounds = try sc.fromSlice(i32, &.{num_full_blocks}, &.{1});
         if (try sparse_select.qsaSelectTopBlocks(sc.s, blk_scores, bounds, kb)) |picks_raw| {
             const picks = try sc.adopt(picks_raw);
+            if (index_slot) |slot| {
+                if (slot.pager) |pager| {
+                    const nb_u32: u32 = @intCast(num_full_blocks);
+                    const prev_spilled: u32 = if (slot.spilled_blocks) |sp|
+                        @min(sp.*, pager.spilledBlocks(slot.history_id, slot.layer))
+                    else
+                        pager.spilledBlocks(slot.history_id, slot.layer);
+                    if (nb_u32 > prev_spilled) {
+                        const install_hot = (nb_u32 - prev_spilled) <= 2;
+                        _ = try pager.spillCompletedBlocks(
+                            slot.history_id,
+                            slot.layer,
+                            k,
+                            v,
+                            block_size,
+                            prev_spilled,
+                            nb_u32,
+                            kv_base,
+                            install_hot,
+                            sc.s,
+                        );
+                        if (slot.spilled_blocks) |sp| sp.* = nb_u32;
+                        if (slot.block_tokens_out) |bt| bt.* = block_size;
+                    }
+
+                    const picks_c = try sc.contiguous(picks);
+                    try mlx.check(mlx.mlx_array_eval(picks_c));
+                    const p_ptr = mlx.mlx_array_data_int32(picks_c) orelse return error.UnreadableArray;
+                    const picks_host = p_ptr[0..@intCast(kb)];
+
+                    const tail_len_c: c_int = l_kv - full_len;
+                    const tail_k: ?mlx.mlx_array = if (tail_len_c > 0)
+                        try sc.sliceAxis(k, 2, @intCast(full_len_usize - kv_base), k_local_len)
+                    else
+                        null;
+                    const tail_v: ?mlx.mlx_array = if (tail_len_c > 0)
+                        try sc.sliceAxis(v, 2, @intCast(full_len_usize - kv_base), k_local_len)
+                    else
+                        null;
+
+                    var gathered = try pager.gatherSelectedBlocks(
+                        slot.history_id,
+                        slot.layer,
+                        picks_host,
+                        block_size,
+                        @intCast(h_kv),
+                        @intCast(d),
+                        @intCast(d_v),
+                        k_dt,
+                        tail_k,
+                        tail_v,
+                        sc.s,
+                    );
+                    defer gathered.deinit();
+                    const paged_out = try mflash_pager.attendCompact(sc.s, pager.allocator, q, &gathered, bs, scale);
+                    return g.adopt(paged_out);
+                }
+            }
             if (try sparse_decode.attend(sc.s, q, k, v, picks, bs, scale)) |fused_raw| {
                 return g.adopt(fused_raw);
             }

@@ -71,7 +71,7 @@ pub fn release(c: *const Ctx, v: *abi.KvView) void {
 }
 
 
-/// Returns the backing layer's MSA2 pooled-key cache slot when the host exposes `*KVCache`.
+/// Returns the backing layer's MSA2 pooled-key cache slot (plus live NVMe pager hooks when active).
 pub fn msa2Slot(c: *const Ctx, layer: u32) ?msa2.Msa2KeyIndexSlot {
     const o = c.cache_ops orelse return null;
     const ptr_op = o.kvCachePtrOp() orelse return null;
@@ -79,7 +79,27 @@ pub fn msa2Slot(c: *const Ctx, layer: u32) ?msa2.Msa2KeyIndexSlot {
     const cache: *KVCache = @ptrCast(@alignCast(raw));
     if (layer >= cache.entries.len) return null;
     const entry = &cache.entries[layer];
-    return .{ .k_bar = &entry.msa2_k_bar, .pooled_tokens = &entry.msa2_pooled_tokens };
+    const pager = cache.activeMFlashPager();
+    return .{
+        .k_bar = &entry.msa2_k_bar,
+        .pooled_tokens = &entry.msa2_pooled_tokens,
+        .pager = pager,
+        .history_id = cache.mflash_history_id,
+        .layer = @intCast(layer),
+        .spilled_blocks = &entry.mflash_spilled_blocks,
+        .block_tokens_out = &entry.mflash_block_tokens,
+        .kv_base_tokens = entry.base,
+        .total_kv_tokens = entry.offset,
+    };
+}
+
+/// Logical KV length for MSA2 budget gating (honors shed cold rows when paged).
+pub fn msa2TotalKvLen(slot: ?msa2.Msa2KeyIndexSlot, view_len: c_int) c_int {
+    if (slot) |sl| {
+        if (sl.total_kv_tokens > 0) return @intCast(sl.total_kv_tokens);
+        if (sl.kv_base_tokens > 0) return view_len + @as(c_int, @intCast(sl.kv_base_tokens));
+    }
+    return view_len;
 }
 /// `v` as the shared attention kernels take it (its arrays stay the view's).
 pub fn dense(v: abi.KvView) DenseKVView {

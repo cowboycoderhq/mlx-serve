@@ -222,8 +222,11 @@ pub fn DecoderAttention(comptime opts: Options) type {
             }
             if (out == null and !extra and window == 0 and !view.packed_reads) {
                 const msa2_budget = msa2.universalBudget();
-                if (msa2_budget > 0 and kv_len > @as(c_int, @intCast(msa2_budget))) {
-                    out = try msa2.gqaSparseAttentionWithCache(g, q_rope, dv.k, dv.v, geo.scale, msa2_budget, msa2.UNIVERSAL_BLOCK_SIZE, msa2.UNIVERSAL_POOL_STRIDE, msa2.UNIVERSAL_SINK_BLOCKS, msa2.UNIVERSAL_LOCAL_BLOCKS, kv.msa2Slot(c, src orelse c.layer));
+                if (msa2_budget > 0) {
+                    const slot = kv.msa2Slot(c, src orelse c.layer);
+                    if (kv.msa2TotalKvLen(slot, kv_len) > @as(c_int, @intCast(msa2_budget))) {
+                        out = try msa2.gqaSparseAttentionWithCache(g, q_rope, dv.k, dv.v, geo.scale, msa2_budget, msa2.UNIVERSAL_BLOCK_SIZE, msa2.UNIVERSAL_POOL_STRIDE, msa2.UNIVERSAL_SINK_BLOCKS, msa2.UNIVERSAL_LOCAL_BLOCKS, slot);
+                    }
                 }
             }
             if (out == null) {

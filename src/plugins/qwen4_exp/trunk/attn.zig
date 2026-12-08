@@ -45,6 +45,7 @@ const BATCHED_PER_SLOT_ATTN_MIN_KV = @import("../../../sdk/blocks/attention/batc
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
 const msa2 = @import("../../../sdk/blocks/attention/msa2.zig");
+const mflash_pager = @import("../../../sdk/kv/mflash_pager.zig");
 
 pub fn gatedFullAttnWith(
     self: *Trunk,
@@ -358,12 +359,48 @@ pub fn gatedFullAttnProjected(
             Qwen4AttnProf.sync(full_v);
             Qwen4AttnProf.lap(q_rope, .proj);
         }
-        const served = try qsaSlotAttn(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale);
-        if (Qwen4AttnProf.active) Qwen4AttnProf.lap(served.out, .qsa);
-        if (self.cost_trace_active) self.cost_attention |= served.cost_bit;
-        _ = mlx.mlx_array_free(attn_out);
-        attn_out = served.out;
-        kv_fused_done = true;
+        if (ctx.qsa_blocks.ctx != null and ctx.qsa_mask.ctx == null and seq_len == 1 and batch == 1 and
+            !kv_view.has_quant_triple and ctx.head_place == null)
+        {
+            if (cache.activeMFlashPager()) |pager| {
+                const kv_entry = &cache.entries[layer];
+                const next_l: ?u16 = if (cfg.full_attention_interval > 0 and layer + cfg.full_attention_interval < cfg.num_hidden_layers)
+                    @intCast(layer + cfg.full_attention_interval)
+                else
+                    null;
+                if (try mflash_pager.qsaPagedDecode(
+                    pager,
+                    cache.mflash_history_id,
+                    @intCast(layer),
+                    next_l,
+                    q_rope,
+                    full_k,
+                    full_v,
+                    ctx.qsa_blocks,
+                    ratio,
+                    attn_scale,
+                    kv_entry.base,
+                    &kv_entry.mflash_spilled_blocks,
+                    &kv_entry.mflash_block_tokens,
+                    self.s,
+                )) |paged_out| {
+                    if (Qwen4AttnProf.active) Qwen4AttnProf.lap(paged_out, .qsa);
+                    if (self.cost_trace_active) self.cost_attention |= 2;
+                    ctx.qsa_arms.noteGather(seq_len);
+                    _ = mlx.mlx_array_free(attn_out);
+                    attn_out = paged_out;
+                    kv_fused_done = true;
+                }
+            }
+        }
+        if (!kv_fused_done) {
+            const served = try qsaSlotAttn(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale);
+            if (Qwen4AttnProf.active) Qwen4AttnProf.lap(served.out, .qsa);
+            if (self.cost_trace_active) self.cost_attention |= served.cost_bit;
+            _ = mlx.mlx_array_free(attn_out);
+            attn_out = served.out;
+            kv_fused_done = true;
+        }
     } else if (ctx.kv_attn_fused and kvAttnFusedEligible(&kv_view, seq_len)) {
         if (try qkvAttnDecodeKernel(self.s, q_rope, &kv_view, attn_scale, sel_mode_moe, none_mask)) |fused| {
             logKvAttnFusedEngaged(&kv_view, q_rope, seq_len);
@@ -382,10 +419,12 @@ pub fn gatedFullAttnProjected(
     }
     if (!kv_fused_done and !kv_view.has_quant_triple) {
         const msa2_budget = msa2.universalBudget();
-        if (msa2_budget > 0 and mlx.getShape(full_k)[2] > @as(c_int, @intCast(msa2_budget))) {
+        const kv_entry = &cache.entries[layer];
+        const total_kv: c_int = if (kv_entry.offset > 0) @intCast(kv_entry.offset) else mlx.getShape(full_k)[2];
+        if (msa2_budget > 0 and total_kv > @as(c_int, @intCast(msa2_budget))) {
             var g = ops.Graph.init(self.allocator, self.s);
             defer g.deinit();
-            const kv_entry = &cache.entries[layer];
+            const pager = cache.activeMFlashPager();
             const sparse_out = try msa2.gqaSparseAttentionWithCache(
                 &g,
                 q_rope,
@@ -397,7 +436,17 @@ pub fn gatedFullAttnProjected(
                 msa2.UNIVERSAL_POOL_STRIDE,
                 msa2.UNIVERSAL_SINK_BLOCKS,
                 msa2.UNIVERSAL_LOCAL_BLOCKS,
-                .{ .k_bar = &kv_entry.msa2_k_bar, .pooled_tokens = &kv_entry.msa2_pooled_tokens },
+                .{
+                    .k_bar = &kv_entry.msa2_k_bar,
+                    .pooled_tokens = &kv_entry.msa2_pooled_tokens,
+                    .pager = pager,
+                    .history_id = cache.mflash_history_id,
+                    .layer = @intCast(layer),
+                    .spilled_blocks = &kv_entry.mflash_spilled_blocks,
+                    .block_tokens_out = &kv_entry.mflash_block_tokens,
+                    .kv_base_tokens = kv_entry.base,
+                    .total_kv_tokens = kv_entry.offset,
+                },
             );
             _ = mlx.mlx_array_free(attn_out);
             attn_out = g.escape(sparse_out);
