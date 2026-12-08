@@ -486,6 +486,7 @@ pub const MFlashKvPager = struct {
     ram_budget_bytes: u64,
     pool: mflash_io.IoPool,
     gpu_slab: ?GpuBlockSlab = null,
+    last_gpu_stream: ?mlx.mlx_stream = null,
     next_history_id: u32 = 1,
     layers: std.AutoHashMapUnmanaged(LayerKey, LayerMeta) = .{},
     pending_write: ?PendingWrite = null,
@@ -639,6 +640,7 @@ pub const MFlashKvPager = struct {
     }
 
     fn ensureSlabLocked(self: *MFlashKvPager, geom: BlockGeometry, s: mlx.mlx_stream) !*GpuBlockSlab {
+        if (mlx.streamIsGpu(s)) self.last_gpu_stream = s;
         if (self.gpu_slab) |*slab| {
             if (!slab.matchesGeom(geom)) return error.GeometryMismatch;
             return slab;
@@ -1037,7 +1039,8 @@ pub const MFlashKvPager = struct {
                 const miss_cnt = spec.plan.misses.len;
                 self.counters.ssd_reads += @as(u64, miss_cnt) * @as(u64, slab.ppb);
                 if (io_errors == 0 and miss_cnt > 0) {
-                    if (s_opt) |s| {
+                    const sync_s = s_opt orelse self.last_gpu_stream;
+                    if (sync_s) |s| {
                         if (mlx.streamIsGpu(s)) _ = mlx.mlx_synchronize(s);
                     }
                     const gen = slab.planner.currentGeneration(spec.history_id);
