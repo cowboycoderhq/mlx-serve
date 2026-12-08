@@ -101,9 +101,19 @@ class APIClient {
     static var agentKey: String { localKey.isEmpty ? "mlx-serve" : localKey }
 
     /// A request to this app's server, carrying `localKey` when one is set.
+    /// Cached `~/.mlx-serve/ablation-key` (trimmed) so local app chats automatically trigger Living Weights & memory.
+    private static let localAblationKey: String = {
+        let path = (NSHomeDirectory() as NSString).appendingPathComponent(".mlx-serve/ablation-key")
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return "" }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }()
+
     static func request(_ url: URL) -> URLRequest {
         var r = URLRequest(url: url)
         if !localKey.isEmpty { r.setValue("Bearer \(localKey)", forHTTPHeaderField: "Authorization") }
+        if !localAblationKey.isEmpty, let host = url.host, host == "127.0.0.1" || host == "localhost" {
+            r.setValue(localAblationKey, forHTTPHeaderField: "X-Ablation-Key")
+        }
         return r
     }
 

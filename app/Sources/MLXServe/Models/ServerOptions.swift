@@ -855,6 +855,22 @@ struct ServerOptions: Codable, Equatable {
         if mlxGguf {
             args += ["--mlx-gguf"]
         }
+        // Auto-enable Living Weights + Factual Memory + EmbeddingGemma router when the user's
+        // `~/.mlx-serve/ablation-profiles` directory and `ablation-key` file (0600) are present.
+        let home = NSHomeDirectory()
+        let ablProfiles = (home as NSString).appendingPathComponent(".mlx-serve/ablation-profiles")
+        let ablKey = (home as NSString).appendingPathComponent(".mlx-serve/ablation-key")
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: ablProfiles, isDirectory: &isDir), isDir.boolValue, fm.fileExists(atPath: ablKey) {
+            args += ["--ablation-profiles", ablProfiles, "--ablation-key-file", ablKey, "--ablation-live"]
+            let ablRouter = (home as NSString).appendingPathComponent(".mlx-serve/ablation-router")
+            var rDir: ObjCBool = false
+            if fm.fileExists(atPath: ablRouter, isDirectory: &rDir), rDir.boolValue,
+               fm.fileExists(atPath: (ablRouter as NSString).appendingPathComponent("config.json")) {
+                args += ["--ablation-router-model", ablRouter]
+            }
+        }
         return args
     }
 
