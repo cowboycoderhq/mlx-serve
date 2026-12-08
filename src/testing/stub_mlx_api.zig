@@ -284,6 +284,11 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .ablation_extract_loaded = struct {
+        fn call(_: *LoadedModel, _: *const host_mlx.AblationExtractReq, _: *host_mlx.AblationExtractOut) host_mlx.Err {
+            unreached();
+        }
+    }.call,
     .ablation_feedback_loaded = struct {
         fn call(_: *LoadedModel, _: *const host_mlx.AblationFeedbackReq, _: *host_mlx.AblationExtractOut) host_mlx.Err {
             unreached();

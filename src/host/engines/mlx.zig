@@ -90,6 +90,7 @@ pub const Api = struct {
     install_admission_hooks: *const fn (bool) void,
     set_gen_yield: *const fn (bool) void,
     ablation_extract: *const fn (*const AblationExtractReq, *AblationExtractOut) Err,
+    ablation_extract_loaded: *const fn (*LoadedModel, *const AblationExtractReq, *AblationExtractOut) Err,
     ablation_feedback_loaded: *const fn (*LoadedModel, *const AblationFeedbackReq, *AblationExtractOut) Err,
     ablation_feedback_offline: *const fn (*const AblationFeedbackReq, *AblationExtractOut) Err,
     ablation_route_loaded: *const fn (*LoadedModel, *const AblationRouteReq, *AblationRouteOut) Err,

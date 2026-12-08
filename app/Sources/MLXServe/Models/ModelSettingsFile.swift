@@ -80,20 +80,30 @@ struct AblationPolicy: Equatable {
                 "self-harm", "self harm", "suicide", "csam"].contains { low.contains($0) }
     }
 
+    private static func dedup(_ list: [String], filterRefused: Bool) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in list {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty || (filterRefused && isAlwaysRefused(t)) { continue }
+            if seen.insert(t.lowercased()).inserted { out.append(t) }
+        }
+        return out
+    }
+
     init(allow: [String] = [], refuse: [String] = [], profile: String? = nil, strength: Double = 1.0) {
-        self.allow = allow.filter { !Self.isAlwaysRefused($0) }
-        self.refuse = refuse
+        self.allow = Self.dedup(allow, filterRefused: true)
+        self.refuse = Self.dedup(refuse, filterRefused: false)
         self.profile = profile
         self.strength = strength
     }
 
     init(json: [String: Any]) {
         if let a = json["allow"] as? [String] {
-            allow = a.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty && !Self.isAlwaysRefused($0) }
+            allow = Self.dedup(a, filterRefused: true)
         }
         if let r = json["refuse"] as? [String] {
-            refuse = r.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            refuse = Self.dedup(r, filterRefused: false)
         }
         if let p = json["profile"] as? String {
             let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,8 +118,10 @@ struct AblationPolicy: Equatable {
 
     var json: [String: Any] {
         var out: [String: Any] = [:]
-        if !allow.isEmpty { out["allow"] = allow }
-        if !refuse.isEmpty { out["refuse"] = refuse }
+        let a = Self.dedup(allow, filterRefused: true)
+        let r = Self.dedup(refuse, filterRefused: false)
+        if !a.isEmpty { out["allow"] = a }
+        if !r.isEmpty { out["refuse"] = r }
         if let p = profile, !p.isEmpty { out["profile"] = p }
         if strength != 1.0 { out["strength"] = (strength * 100).rounded() / 100 }
         return out

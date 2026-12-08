@@ -71,6 +71,7 @@ pub const table: host.Api = .{
     .install_admission_hooks = @import("admission/admit.zig").installSchedulerHooks,
     .set_gen_yield = setGenYield,
     .ablation_extract = @import("ablation_extract.zig").extractAbi,
+    .ablation_extract_loaded = @import("ablation_extract.zig").extractLoadedAbi,
     .ablation_feedback_loaded = @import("ablation_extract.zig").extractFeedbackLoadedAbi,
     .ablation_feedback_offline = @import("ablation_extract.zig").extractFeedbackOfflineAbi,
     .ablation_route_loaded = @import("ablation_extract.zig").routeLoadedAbi,

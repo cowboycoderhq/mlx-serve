@@ -922,6 +922,18 @@ const PolicyJob = struct {
     }
 };
 
+const ExtractLoadedJob = struct {
+    lm: *LoadedModel,
+    req: *const mlx_engine.AblationExtractReq,
+    out: *mlx_engine.AblationExtractOut,
+    err_name: ?[]const u8 = null,
+
+    fn run(ctx_ptr: *anyopaque) void {
+        const self: *ExtractLoadedJob = @ptrCast(@alignCast(ctx_ptr));
+        self.err_name = mlx_engine.api().ablation_extract_loaded(self.lm, self.req, self.out);
+    }
+};
+
 fn stripSystemReminder(text: []const u8) []const u8 {
     var s = std.mem.trim(u8, text, " \t\r\n");
     while (std.mem.startsWith(u8, s, "<system-reminder>")) {
@@ -1349,7 +1361,8 @@ pub fn applyModelPolicy(
         .neutral => return null,
         .allow => {
             const topic = if (pout.matched_index < allow_slices.len) allow_slices[pout.matched_index] else "this topic";
-            // Activate the configured static/adaptive refusal-removal profile if loaded and model-matched.
+            // Activate the configured static refusal-removal profile — auto-extracting it ONCE on the
+            // already-loaded model into `<ablation-profiles>/auto-<sha12>/` when none exists yet.
             if (http_server.g_ablation) |*set| {
                 if (lm.config) |cfg| {
                     const serves = if (cfg.plugin) |pb| pb.parsed.caps.ablation else false;
@@ -1365,11 +1378,47 @@ pub fn applyModelPolicy(
                                 }
                             }
                         }
+                        // No static refusal-removal profile exists for this model yet: auto-extract it once!
+                        if (chosen == null and set.profiles_dir.len > 0) {
+                            var name_buf: [24]u8 = undefined;
+                            const auto_name = std.fmt.bufPrint(&name_buf, "auto-{s}", .{sha[0..12]}) catch "";
+                            if (auto_name.len > 0) {
+                                const out_dir = std.fs.path.join(allocator, &.{ set.profiles_dir, auto_name }) catch null;
+                                defer if (out_dir) |d| allocator.free(d);
+                                if (out_dir) |d| {
+                                    const ereq: mlx_engine.AblationExtractReq = .{
+                                        .io = stream.io,
+                                        .allocator = allocator,
+                                        .model_dir = lm.path,
+                                        .out_dir = d,
+                                        .adaptive = false,
+                                    };
+                                    var eout: mlx_engine.AblationExtractOut = .{};
+                                    var ejob: ExtractLoadedJob = .{ .lm = lm, .req = &ereq, .out = &eout };
+                                    var egen: GenRequest = .{
+                                        .ctx = &ejob,
+                                        .run = ExtractLoadedJob.run,
+                                        .model = lm,
+                                        .peak_bytes = (lm.bytes_on_disk orelse 0) + (256 << 20),
+                                    };
+                                    sch.runGeneration(&egen) catch |e| {
+                                        log.warn("[ablation] auto-extract failed: {s}\n", .{@errorName(e)});
+                                    };
+                                    if (ejob.err_name == null) {
+                                        chosen = set.upsertProfile(stream.io, auto_name) catch null;
+                                        log.info("[ablation] auto-extracted refusal direction profile '{s}' (layer={d})\n", .{ auto_name, eout.layer });
+                                    } else {
+                                        log.warn("[ablation] auto-extract error: {s}\n", .{ejob.err_name.?});
+                                    }
+                                }
+                            }
+                        }
                         if (chosen) |prof| {
                             if (prof.refused == null and prof.direction.len == cfg.hidden_size and std.mem.eql(u8, &sha, &prof.config_sha256)) {
                                 const sel: Selected = .{ .profile = prof, .strength = policy.strength };
                                 stream.ablation = sel.request();
                                 stream.ablation_header_len = headerLine(&stream.ablation_header, sel).len;
+                                log.info("[ablation] policy ALLOW '{s}' -> armed profile={s} strength={d:.2}\n", .{ topic, prof.name, policy.strength });
                             }
                         }
                     };
