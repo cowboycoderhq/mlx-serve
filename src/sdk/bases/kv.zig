@@ -3,6 +3,8 @@
 const abi = @import("../../abi/plugin.zig");
 const block = @import("block.zig");
 const DenseKVView = @import("../blocks/attention/kv_view.zig").DenseKVView;
+const KVCache = @import("../kv/cache.zig").KVCache;
+const msa2 = @import("../blocks/attention/msa2.zig");
 
 const Array = block.Array;
 const Ctx = block.Ctx;
@@ -68,6 +70,17 @@ pub fn release(c: *const Ctx, v: *abi.KvView) void {
     if (c.cache_ops) |o| o.release(v);
 }
 
+
+/// Returns the backing layer's MSA2 pooled-key cache slot when the host exposes `*KVCache`.
+pub fn msa2Slot(c: *const Ctx, layer: u32) ?msa2.Msa2KeyIndexSlot {
+    const o = c.cache_ops orelse return null;
+    const ptr_op = o.kvCachePtrOp() orelse return null;
+    const raw = ptr_op(c.cache()) orelse return null;
+    const cache: *KVCache = @ptrCast(@alignCast(raw));
+    if (layer >= cache.entries.len) return null;
+    const entry = &cache.entries[layer];
+    return .{ .k_bar = &entry.msa2_k_bar, .pooled_tokens = &entry.msa2_pooled_tokens };
+}
 /// `v` as the shared attention kernels take it (its arrays stay the view's).
 pub fn dense(v: abi.KvView) DenseKVView {
     return .{

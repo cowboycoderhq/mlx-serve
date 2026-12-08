@@ -947,16 +947,47 @@ pub fn universalBudget() u32 {
     return std.fmt.parseInt(u32, raw, 10) catch 0;
 }
 
+/// Optional per-layer cached 4x Softmax-Pooled historical key index (`KVCacheEntry` fields).
+/// Eliminates redundant O(L_kv) pooling during decode — only newly completed 16-token blocks
+/// are pooled and appended (0 pooling work on 15 of every 16 decode tokens).
+pub const Msa2KeyIndexSlot = struct {
+    k_bar: *mlx.mlx_array,
+    pooled_tokens: *usize,
+};
+
+/// Compute 4x norm-saliency Softmax Pool over a key slice `[B, H_kv, len, D]` and return
+/// pooled keys `[B, H_kv, len / pool_stride, D]` in the input's native dtype (`bf16`/`f16`/`f32`).
+fn poolKeySlice(g: *ops.Graph, k_slice: ops.Array, pool_stride: c_int) !ops.Array {
+    var sc = g.scope();
+    defer sc.deinit();
+
+    const sh = ops.shape(k_slice);
+    const b = sh[0];
+    const h_kv = sh[1];
+    const len = sh[2];
+    const d = sh[3];
+    const orig_dt = ops.dtype(k_slice);
+    const n_pooled: c_int = @divExact(len, pool_stride);
+
+    const k_f32 = if (orig_dt == .float32) k_slice else try sc.astype(k_slice, .float32);
+    const k_win = try sc.reshape(k_f32, &.{ b, h_kv, n_pooled, pool_stride, d });
+    const k_sq = try sc.sum(try sc.mul(k_win, k_win), -1, true);
+    const eps_s = try sc.scalar(@as(f32, 1e-6), .float32);
+    const k_norm = try sc.sqrt(try sc.add(k_sq, eps_s));
+    const inv_sqrt_d = try sc.scalar(@as(f32, 1.0 / @sqrt(@as(f32, @floatFromInt(d)))), .float32);
+    const w_pool = try sc.softmax(try sc.mul(k_norm, inv_sqrt_d), -2, true);
+    const k_bar_f32 = try sc.sum(try sc.mul(w_pool, k_win), -2, false);
+    const k_bar = if (orig_dt == .float32) k_bar_f32 else try sc.astype(k_bar_f32, orig_dt);
+    return g.keep(k_bar);
+}
+
 /// Training-free MSA2-GQA sparse attention for ANY standard separate-K/V GQA or MQA model:
 ///   - `q`: `[B, H_q, S_q, D]`
 ///   - `k`: `[B, H_kv, L_kv, D]`
 ///   - `v`: `[B, H_kv, L_kv, D_v]`
 ///
-/// When `budget_tokens == 0`, `L_kv <= budget_tokens`, or `S_q > local_len`, executes exact
-/// full SDPA with zero overhead. Otherwise summarizes historical 16-token blocks with 4x
-/// norm-saliency Softmax Pool, scores blocks with exp-free Max-Max across each KV head's
-/// query group (MSA2 Eq. 5 & 8), pins sink and trailing local blocks, gathers only the top-k
-/// selected blocks (total `<= budget_tokens`), and runs exact SDPA over the compact KV subset.
+/// Stateless wrapper (recomputes pooled historical keys on every call). Callers with a
+/// persistent `KVCache` should prefer `gqaSparseAttentionWithCache` for O(1)-amortized pooling.
 pub fn gqaSparseAttention(
     g: *ops.Graph,
     q: ops.Array,
@@ -968,6 +999,30 @@ pub fn gqaSparseAttention(
     pool_stride: u32,
     sink_blocks: u32,
     local_blocks: u32,
+) !ops.Array {
+    return gqaSparseAttentionWithCache(g, q, k, v, scale, budget_tokens, block_size, pool_stride, sink_blocks, local_blocks, null);
+}
+
+/// Training-free MSA2-GQA sparse attention with optional incremental `bf16` pooled-key caching.
+///
+/// When `budget_tokens == 0`, `L_kv <= budget_tokens`, or `S_q > local_len`, executes exact
+/// full SDPA with zero overhead. Otherwise summarizes historical 16-token blocks via cached 4x
+/// norm-saliency Softmax Pool in native dtype (`bf16`), scores blocks in native dtype with
+/// exp-free Max-Max across each KV head's query group (MSA2 Eq. 5 & 8), pins sink and trailing
+/// local blocks, gathers only the top-k selected blocks (`<= budget_tokens`), and runs exact
+/// SDPA over the compact KV subset.
+pub fn gqaSparseAttentionWithCache(
+    g: *ops.Graph,
+    q: ops.Array,
+    k: ops.Array,
+    v: ops.Array,
+    scale: f32,
+    budget_tokens: u32,
+    block_size: u32,
+    pool_stride: u32,
+    sink_blocks: u32,
+    local_blocks: u32,
+    index_slot: ?Msa2KeyIndexSlot,
 ) !ops.Array {
     var sc = g.scope();
     defer sc.deinit();
@@ -1012,7 +1067,8 @@ pub fn gqaSparseAttention(
     }
     const k_keep: c_int = @intCast(k_keep_u32);
     const group: c_int = @divExact(h_q, h_kv);
-    const num_pooled: c_int = num_hist_blocks * ppb;
+    const k_dt = ops.dtype(k);
+    const hist_len_usize: usize = @intCast(hist_len);
 
     // 1. Slice historical vs pinned local K/V.
     const k_hist = try sc.sliceAxis(k, 2, 0, hist_len);
@@ -1020,25 +1076,52 @@ pub fn gqaSparseAttention(
     const k_local = try sc.sliceAxis(k, 2, hist_len, l_kv);
     const v_local = try sc.sliceAxis(v, 2, hist_len, l_kv);
 
-    // 2. 4x norm-saliency Softmax Pool on historical K: preserves high-norm anchor/retrieval keys.
-    const k_hist_f32 = if (ops.dtype(k_hist) == .float32) k_hist else try sc.astype(k_hist, .float32);
-    const k_win = try sc.reshape(k_hist_f32, &.{ b, h_kv, num_pooled, ps, d });
-    const k_sq = try sc.sum(try sc.mul(k_win, k_win), -1, true);
-    const eps_s = try sc.scalar(@as(f32, 1e-6), .float32);
-    const k_norm = try sc.sqrt(try sc.add(k_sq, eps_s));
-    const inv_sqrt_d = try sc.scalar(@as(f32, 1.0 / @sqrt(@as(f32, @floatFromInt(d)))), .float32);
-    const w_pool = try sc.softmax(try sc.mul(k_norm, inv_sqrt_d), -2, true);
-    const k_bar = try sc.sum(try sc.mul(w_pool, k_win), -2, false); // [B, H_kv, num_pooled, D]
+    // 2. Cached incremental 4x norm-saliency Softmax Pool on historical K (native dtype).
+    var k_bar: ops.Array = .{ .ctx = null };
+    if (index_slot) |slot| {
+        const prev_tok = slot.pooled_tokens.*;
+        const cache_usable = slot.k_bar.ctx != null and
+            prev_tok > 0 and
+            prev_tok <= hist_len_usize and
+            prev_tok % pool_stride == 0 and
+            ops.dtype(slot.k_bar.*) == k_dt and
+            blk: {
+                const csh = ops.shape(slot.k_bar.*);
+                break :blk csh.len == 4 and csh[0] == b and csh[1] == h_kv and
+                    csh[2] == @as(c_int, @intCast(prev_tok / pool_stride)) and csh[3] == d;
+            };
+        if (cache_usable and prev_tok == hist_len_usize) {
+            // Fast path (15 of every 16 decode tokens): zero pooling, zero copy.
+            k_bar = slot.k_bar.*;
+        } else if (cache_usable) {
+            // Incremental append: pool ONLY newly completed historical blocks.
+            const k_delta = try sc.sliceAxis(k, 2, @intCast(prev_tok), hist_len);
+            const delta_bar = try poolKeySlice(&sc, k_delta, ps);
+            const merged = try sc.concat(&.{ slot.k_bar.*, delta_bar }, 2);
+            try mlx.check(mlx.mlx_array_set(slot.k_bar, merged));
+            slot.pooled_tokens.* = hist_len_usize;
+            k_bar = merged;
+        } else {
+            // Cold build: pool all historical blocks once and persist in native dtype.
+            const fresh = try poolKeySlice(&sc, k_hist, ps);
+            try mlx.check(mlx.mlx_array_set(slot.k_bar, fresh));
+            slot.pooled_tokens.* = hist_len_usize;
+            k_bar = fresh;
+        }
+    } else {
+        k_bar = try poolKeySlice(&sc, k_hist, ps);
+    }
 
-    // 3. Exp-free Max-Max multi-head block scoring across each KV head's query group (MSA2 Eq. 5 & 8).
-    const q_f32 = if (ops.dtype(q) == .float32) q else try sc.astype(q, .float32);
-    const q_grp = try sc.reshape(q_f32, &.{ b, h_kv, group * s_q, d });
+    // 3. Exp-free Max-Max multi-head block scoring in native dtype (MSA2 Eq. 5 & 8).
+    // Positive `scale` is monotonic and does not affect Max-Max Top-K ordering.
+    const q_score = if (ops.dtype(q) == k_dt) q else try sc.astype(q, k_dt);
+    const q_grp = try sc.reshape(q_score, &.{ b, h_kv, group * s_q, d });
     const k_bar_t = try sc.transpose(k_bar, &.{ 0, 1, 3, 2 }); // [B, H_kv, D, num_pooled]
-    const scale_arr = try sc.scalar(scale, .float32);
-    const raw_scores = try sc.mul(try sc.matmul(q_grp, k_bar_t), scale_arr);
+    const raw_scores = try sc.matmul(q_grp, k_bar_t);
     const blk_view = try sc.reshape(raw_scores, &.{ b, h_kv, group * s_q, num_hist_blocks, ppb });
     const max_in_blk = try sc.max(blk_view, -1, false);
-    var blk_scores = try sc.max(max_in_blk, -2, false); // [B, H_kv, num_hist_blocks]
+    const blk_scores_raw = try sc.max(max_in_blk, -2, false); // [B, H_kv, num_hist_blocks]
+    var blk_scores = if (ops.dtype(blk_scores_raw) == .float32) blk_scores_raw else try sc.astype(blk_scores_raw, .float32);
 
     // 4. Pin leading sink blocks so they always survive Top-K.
     const sink_eff: c_int = @intCast(@min(sink_blocks, k_keep_u32));
@@ -1054,7 +1137,7 @@ pub fn gqaSparseAttention(
     const neg_scores = try sc.neg(blk_scores);
     const order = try sc.argsort(neg_scores, -1);
     const top_unsorted = try sc.sliceAxis(order, 2, 0, k_keep); // [B, H_kv, k_keep]
-    // Re-sort selected block IDs ascending so gathered history preserves temporal order.
+    // Re-sort selected block IDs ascending for temporal order & coalesced memory gathers.
     const top_i32 = if (ops.dtype(top_unsorted) == .int32) top_unsorted else try sc.astype(top_unsorted, .int32);
     const sort_perm = try sc.argsort(top_i32, -1);
     const bh = b * h_kv;
@@ -1944,6 +2027,56 @@ test "msa2 gqaSparseAttention: exact parity when budget >= L_kv and >0.999 needl
         }
         const cos = dot / (@sqrt(nr) * @sqrt(ng));
         try testing.expect(cos > 0.999);
+    }
+    try testing.expectEqual(live_before, ops.liveForTest());
+}
+
+test "msa2 gqaSparseAttentionWithCache: incremental bf16 k_bar cache matches cold pass across decode growth" {
+    if (!parity.mlxDeviceUsable()) return;
+    const live_before = ops.liveForTest();
+    {
+        var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+
+        var rng = std.Random.DefaultPrng.init(0x5A2C_A5E1);
+        const rnd = rng.random();
+        const a = testing.allocator;
+        const h_q: usize = 8;
+        const h_kv: usize = 2;
+        const d: usize = 32;
+        const l_max: usize = 600;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+        const q_buf = try a.alloc(f32, h_q * d);
+        defer a.free(q_buf);
+        const k_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(k_buf);
+        const v_buf = try a.alloc(f32, h_kv * l_max * d);
+        defer a.free(v_buf);
+        fillDeterministic(rnd, q_buf);
+        fillDeterministic(rnd, k_buf);
+        fillDeterministic(rnd, v_buf);
+
+        const q_arr = try g.astype(try g.fromSlice(f32, q_buf, &.{ 1, h_q, 1, d }), .bfloat16);
+        const k_full = try g.astype(try g.fromSlice(f32, k_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+        const v_full = try g.astype(try g.fromSlice(f32, v_buf, &.{ 1, h_kv, l_max, d }), .bfloat16);
+
+        var cached_bar = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cached_bar);
+        var cached_toks: usize = 0;
+        const slot: Msa2KeyIndexSlot = .{ .k_bar = &cached_bar, .pooled_tokens = &cached_toks };
+
+        // Walk through 3 decode lengths: cold build (512), cache hit (515), incremental append (560).
+        for ([_]c_int{ 512, 515, 560 }) |len| {
+            const k_cur = try g.sliceAxis(k_full, 2, 0, len);
+            const v_cur = try g.sliceAxis(v_full, 2, 0, len);
+            const cold = try gqaSparseAttention(&g, q_arr, k_cur, v_cur, scale, 128, 16, 4, 1, 2);
+            const hot = try gqaSparseAttentionWithCache(&g, q_arr, k_cur, v_cur, scale, 128, 16, 4, 1, 2, slot);
+            const cold_f = try readF32Host(&g, cold);
+            const hot_f = try readF32Host(&g, hot);
+            for (cold_f, hot_f) |c_val, h_val| try testing.expectApproxEqAbs(c_val, h_val, 1e-5);
+        }
+        try testing.expectEqual(@as(usize, 528), cached_toks);
     }
     try testing.expectEqual(live_before, ops.liveForTest());
 }

@@ -54,6 +54,10 @@ pub const KVCacheEntry = struct {
     shared_view: bool = false,
     /// Rows the restored snapshot had written; only read while `shared_view`.
     shared_rows: usize = 0,
+    /// Optional cached 4x Softmax-Pooled historical keys `[B, H_kv, pooled_tokens/stride, D]`
+    /// for universal MSA2-GQA sparse attention (empty when `--msa2-budget` is off).
+    msa2_k_bar: mlx.mlx_array = .{ .ctx = null },
+    msa2_pooled_tokens: usize = 0,
 };
 
 pub fn newEmptyKVEntry() KVCacheEntry {
@@ -72,6 +76,8 @@ pub fn newEmptyKVEntry() KVCacheEntry {
         .value_biases_view = mlx.mlx_array_new(),
         .offset = 0,
         .initialized = false,
+        .msa2_k_bar = mlx.mlx_array_new(),
+        .msa2_pooled_tokens = 0,
     };
 }
 
@@ -96,6 +102,7 @@ pub fn freeKVEntry(e: *KVCacheEntry) void {
     _ = mlx.mlx_array_free(e.key_biases_view);
     _ = mlx.mlx_array_free(e.value_scales_view);
     _ = mlx.mlx_array_free(e.value_biases_view);
+    _ = mlx.mlx_array_free(e.msa2_k_bar);
 }
 
 pub const KVCache = struct {
@@ -151,7 +158,7 @@ pub const KVCache = struct {
         var total: u64 = 0;
         for (self.entries) |e| {
             if (!e.initialized or e.shared_view) continue;
-            inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+            inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases, e.msa2_k_bar }) |arr| {
                 total += arrayBytes(arr);
             }
         }
@@ -1073,6 +1080,11 @@ pub const KVCache = struct {
             }
             // The rows now live in this cache's own buffer, not a restored share.
             entry.shared_view = false;
+            if (entry.msa2_pooled_tokens > 0 and base < entry.msa2_pooled_tokens) {
+                _ = mlx.mlx_array_free(entry.msa2_k_bar);
+                entry.msa2_k_bar = mlx.mlx_array_new();
+                entry.msa2_pooled_tokens = 0;
+            }
         }
     }
 
@@ -1120,11 +1132,19 @@ pub const KVCache = struct {
                 entry.initialized = false;
                 entry.offset = 0;
                 entry.base = 0;
+                _ = mlx.mlx_array_free(entry.msa2_k_bar);
+                entry.msa2_k_bar = mlx.mlx_array_new();
+                entry.msa2_pooled_tokens = 0;
                 continue;
             }
 
             // Just update offset — the buffer still holds data but views will
             // only expose [0:len]. No need to shrink the pre-allocated buffer.
+            if (entry.msa2_pooled_tokens > len) {
+                _ = mlx.mlx_array_free(entry.msa2_k_bar);
+                entry.msa2_k_bar = mlx.mlx_array_new();
+                entry.msa2_pooled_tokens = 0;
+            }
             entry.offset = len;
             try self.rebuildViews(entry, s);
         }

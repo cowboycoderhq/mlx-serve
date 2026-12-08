@@ -254,7 +254,7 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     if (!view.packed_reads and !c.bidirectional) {
         const msa2_budget = msa2.universalBudget();
         if (msa2_budget > 0 and ops.shape(dv.k)[2] > @as(c_int, @intCast(msa2_budget))) {
-            return msa2.gqaSparseAttention(g, q, dv.k, dv.v, scale, msa2_budget, msa2.UNIVERSAL_BLOCK_SIZE, msa2.UNIVERSAL_POOL_STRIDE, msa2.UNIVERSAL_SINK_BLOCKS, msa2.UNIVERSAL_LOCAL_BLOCKS);
+            return msa2.gqaSparseAttentionWithCache(g, q, dv.k, dv.v, scale, msa2_budget, msa2.UNIVERSAL_BLOCK_SIZE, msa2.UNIVERSAL_POOL_STRIDE, msa2.UNIVERSAL_SINK_BLOCKS, msa2.UNIVERSAL_LOCAL_BLOCKS, kv.msa2Slot(c, c.layer));
         }
     }
     if (causal) {

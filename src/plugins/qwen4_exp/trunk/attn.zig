@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
 const mrope = @import("../../../sdk/vision/mrope.zig");
 const log = @import("../../../sdk/util/log.zig");
 const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");
@@ -43,6 +44,7 @@ const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKV
 const BATCHED_PER_SLOT_ATTN_MIN_KV = @import("../../../sdk/blocks/attention/batched.zig").BATCHED_PER_SLOT_ATTN_MIN_KV;
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
+const msa2 = @import("../../../sdk/blocks/attention/msa2.zig");
 
 pub fn gatedFullAttnWith(
     self: *Trunk,
@@ -378,8 +380,32 @@ pub fn gatedFullAttnProjected(
             kv_fused_done = true;
         }
     }
+    if (!kv_fused_done and !kv_view.has_quant_triple) {
+        const msa2_budget = msa2.universalBudget();
+        if (msa2_budget > 0 and mlx.getShape(full_k)[2] > @as(c_int, @intCast(msa2_budget))) {
+            var g = ops.Graph.init(self.allocator, self.s);
+            defer g.deinit();
+            const kv_entry = &cache.entries[layer];
+            const sparse_out = try msa2.gqaSparseAttentionWithCache(
+                &g,
+                q_rope,
+                full_k,
+                full_v,
+                attn_scale,
+                msa2_budget,
+                msa2.UNIVERSAL_BLOCK_SIZE,
+                msa2.UNIVERSAL_POOL_STRIDE,
+                msa2.UNIVERSAL_SINK_BLOCKS,
+                msa2.UNIVERSAL_LOCAL_BLOCKS,
+                .{ .k_bar = &kv_entry.msa2_k_bar, .pooled_tokens = &kv_entry.msa2_pooled_tokens },
+            );
+            _ = mlx.mlx_array_free(attn_out);
+            attn_out = g.escape(sparse_out);
+            kv_fused_done = true;
+        }
+    }
     if (kv_fused_done) {
-        // packed kernel handled this layer
+        // packed or sparse kernel handled this layer
     } else if (is_prefill) {
         if (try fusedSdpa256Prefill(self.s, q_rope, full_k, full_v, attn_scale, 0)) |fused| {
             _ = mlx.mlx_array_free(attn_out);
