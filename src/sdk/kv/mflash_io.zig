@@ -334,7 +334,10 @@ pub const IoPool = struct {
         const counts = try a.alloc(usize, qn);
         defer a.free(counts);
         @memset(counts, 0);
-        for (requests) |r| counts[@intCast(r.block_id % qn)] += 1;
+        for (requests) |r| {
+            const stripe_unit: u64 = @max(@as(u64, 1), @as(u64, r.len) / BLOCK_BYTES);
+            counts[@intCast((r.block_id / stripe_unit) % qn)] += 1;
+        }
 
         const per_reqs = try a.alloc([]IoRequest, qn);
         const per_res = try a.alloc([]IoStatus, qn);
@@ -360,7 +363,8 @@ pub const IoPool = struct {
         }
         @memset(counts, 0);
         for (requests, 0..) |r, idx| {
-            const qi: usize = @intCast(r.block_id % qn);
+            const stripe_unit: u64 = @max(@as(u64, 1), @as(u64, r.len) / BLOCK_BYTES);
+            const qi: usize = @intCast((r.block_id / stripe_unit) % qn);
             const pos = counts[qi];
             per_reqs[qi][pos] = r;
             per_orig[qi][pos] = idx;

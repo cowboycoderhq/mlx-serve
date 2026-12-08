@@ -1168,60 +1168,28 @@ pub fn gqaSparseAttentionWithCache(
             const picks = try sc.adopt(picks_raw);
             if (index_slot) |slot| {
                 if (slot.pager) |pager| {
-                    const nb_u32: u32 = @intCast(num_full_blocks);
-                    const prev_spilled: u32 = if (slot.spilled_blocks) |sp|
-                        @min(sp.*, pager.spilledBlocks(slot.history_id, slot.layer))
-                    else
-                        pager.spilledBlocks(slot.history_id, slot.layer);
-                    if (nb_u32 > prev_spilled) {
-                        const install_hot = (nb_u32 - prev_spilled) <= 2;
-                        _ = try pager.spillCompletedBlocks(
-                            slot.history_id,
-                            slot.layer,
-                            k,
-                            v,
-                            block_size,
-                            prev_spilled,
-                            nb_u32,
-                            kv_base,
-                            install_hot,
-                            sc.s,
-                        );
-                        if (slot.spilled_blocks) |sp| sp.* = nb_u32;
-                        if (slot.block_tokens_out) |bt| bt.* = block_size;
-                    }
-
-                    const picks_c = try sc.contiguous(picks);
-                    try mlx.check(mlx.mlx_array_eval(picks_c));
-                    const p_ptr = mlx.mlx_array_data_int32(picks_c) orelse return error.UnreadableArray;
-                    const picks_host = p_ptr[0..@intCast(kb)];
-
-                    const tail_len_c: c_int = l_kv - full_len;
-                    const tail_k: ?mlx.mlx_array = if (tail_len_c > 0)
-                        try sc.sliceAxis(k, 2, @intCast(full_len_usize - kv_base), k_local_len)
-                    else
-                        null;
-                    const tail_v: ?mlx.mlx_array = if (tail_len_c > 0)
-                        try sc.sliceAxis(v, 2, @intCast(full_len_usize - kv_base), k_local_len)
-                    else
-                        null;
-
-                    var gathered = try pager.gatherSelectedBlocks(
+                    var local_spilled: u32 = if (slot.spilled_blocks) |sp| sp.* else 0;
+                    var local_bt: u32 = if (slot.block_tokens_out) |bt| bt.* else block_size;
+                    if (try mflash_pager.qsaPagedDecode(
+                        pager,
                         slot.history_id,
                         slot.layer,
-                        picks_host,
-                        block_size,
-                        @intCast(h_kv),
-                        @intCast(d),
-                        @intCast(d_v),
-                        k_dt,
-                        tail_k,
-                        tail_v,
+                        null,
+                        q,
+                        k,
+                        v,
+                        picks,
+                        bs,
+                        scale,
+                        kv_base,
+                        &local_spilled,
+                        &local_bt,
                         sc.s,
-                    );
-                    defer gathered.deinit();
-                    const paged_out = try mflash_pager.attendCompact(sc.s, pager.allocator, q, &gathered, bs, scale);
-                    return g.adopt(paged_out);
+                    )) |paged_out| {
+                        if (slot.spilled_blocks) |sp| sp.* = local_spilled;
+                        if (slot.block_tokens_out) |bt| bt.* = local_bt;
+                        return g.adopt(paged_out);
+                    }
                 }
             }
             if (try sparse_decode.attend(sc.s, q, k, v, picks, bs, scale)) |fused_raw| {
