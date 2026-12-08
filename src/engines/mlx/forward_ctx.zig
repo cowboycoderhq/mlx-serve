@@ -175,6 +175,13 @@ pub const ForwardCtx = struct {
     kv_attn_verify_fused: bool = false,
     /// The request's directional ablation (`abi.Forward.ablation`); null = none.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,
+    /// The armed, kernel-shaped directional ablation for THIS forward (`abi.Forward.ablation` as armed by the
+    /// plugin over its slots; multi-slot `Ablation`s stay whole on batched rows). qwen4_exp's trunk and MTP head
+    /// apply it at every residual write; null = the forward runs unchanged.
+    abi_ablation: ?*const abi.Ablation = null,
+    /// When set, only slot `abi_ablation_slot.?` of the multi-slot `abi_ablation` applies (a serial per-slot
+    /// forward over a batched request): the trunk arms that slot's rows alone.
+    abi_ablation_slot: ?u32 = null,
     /// The request's LoRA adapter (`--lora-module` alias, `SubmitParams.adapter_id`); the plugin forward
     /// stamps it onto `abi.Forward.adapter_id`. 0 = the base model as loaded.
     adapter_id: u64 = 0,

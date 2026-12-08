@@ -34,6 +34,8 @@ const ssmRestore = @import("../../engines/mlx/ssm/entry.zig").ssmRestore;
 const ssmSnapshot = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshot;
 const ssmSnapshotDeinit = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshotDeinit;
 const Trunk = @import("trunk.zig").Trunk;
+const abi = @import("../../abi/plugin.zig");
+const ablate = @import("ablate.zig");
 const concatAxis0 = @import("../../mlx/array.zig").concatAxis0;
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const attn256MaxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
@@ -569,15 +571,25 @@ pub fn qwen4MtpAdvance(cache: *KVCache, seq_offset: *usize, seq_len: c_int) void
 /// slot's 3-D table there (prompt rows spanning the image) and the
 /// scalar `offset + delta` past it — the same two arms as the trunk.
 pub fn qwen4MtpForward(self: *Trunk, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject) !Qwen4MtpOut {
+    return self.qwen4MtpForwardAbl(stream_prev, token_ids_in, pos_offset, mrope_ctx, project, null);
+}
+
+/// The head forward with the request's armed multi-rank ablation applied to the head's own residual writes
+/// (the combined-stream entry, the attention and MLP deltas); null = unchanged forward.
+pub fn qwen4MtpForwardAbl(self: *Trunk, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, ablation: ?*const abi.Ablation) !Qwen4MtpOut {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveModule(m);
-    return self.qwen4MtpForwardLive(m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, null);
+    return self.qwen4MtpForwardLiveAbl(m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, null, ablation);
 }
 
 pub fn qwen4MtpForwardOn(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject) !Qwen4MtpOut {
+    return self.qwen4MtpForwardOnAbl(st, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, null);
+}
+
+pub fn qwen4MtpForwardOnAbl(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, ablation: ?*const abi.Ablation) !Qwen4MtpOut {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveState(st);
-    return self.qwen4MtpForwardLive(m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, null);
+    return self.qwen4MtpForwardLiveAbl(m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, null, ablation);
 }
 
 /// A draft row written past a padded history append. Key slots `[live_end, dead_end)`
@@ -590,9 +602,13 @@ pub const HeadPlace = struct {
 };
 
 pub fn qwen4MtpForwardPlaced(self: *Trunk, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *const HeadPlace, project: Qwen4MtpProject) !Qwen4MtpOut {
+    return self.qwen4MtpForwardPlacedAbl(stream_prev, token_ids_in, place, project, null);
+}
+
+pub fn qwen4MtpForwardPlacedAbl(self: *Trunk, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *const HeadPlace, project: Qwen4MtpProject, ablation: ?*const abi.Ablation) !Qwen4MtpOut {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveModule(m);
-    return self.qwen4MtpForwardLive(m, &live, stream_prev, token_ids_in, 0, null, project, place);
+    return self.qwen4MtpForwardLiveAbl(m, &live, stream_prev, token_ids_in, 0, null, project, place, ablation);
 }
 
 pub const Qwen4MtpBatchRow = struct {
@@ -641,6 +657,16 @@ pub fn qwen4MtpForwardBatched(
     project: Qwen4MtpProject,
     depth: u32,
 ) ![]Qwen4MtpOut {
+    return self.qwen4MtpForwardBatchedAbl(rows, project, depth, null);
+}
+
+pub fn qwen4MtpForwardBatchedAbl(
+    self: *Trunk,
+    rows: []const Qwen4MtpBatchRow,
+    project: Qwen4MtpProject,
+    depth: u32,
+    ablation: ?*const abi.Ablation,
+) ![]Qwen4MtpOut {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
     if (rows.len == 0) return error.EmptyMtpBatch;
     if (rows.len > MAX_BATCH_ROWS) return error.MtpBatchTooWide;
@@ -658,7 +684,17 @@ pub fn qwen4MtpForwardBatched(
         var buf = try Qwen4MtpOutBuf.init(self.allocator, rows.len);
         errdefer buf.deinit();
         for (rows, 0..) |r, i| {
-            buf.items[i] = try self.qwen4MtpForwardOn(r.st, r.stream, r.token_ids, r.pos_offset, r.mrope_ctx, project);
+            // Per-lane rows arm their own slice of a multi-slot ablation.
+            if (ablation) |ab| {
+                if (try ablate.armSlot(self.allocator, self.s, ab, i)) |armed_val| {
+                    var armed = armed_val;
+                    defer armed.deinit();
+                    buf.items[i] = try self.qwen4MtpForwardOnAblArmed(r.st, r.stream, r.token_ids, r.pos_offset, r.mrope_ctx, project, &armed);
+                    buf.built = i + 1;
+                    continue;
+                }
+            }
+            buf.items[i] = try self.qwen4MtpForwardOnAbl(r.st, r.stream, r.token_ids, r.pos_offset, r.mrope_ctx, project, ablation);
             buf.built = i + 1;
         }
         return buf.abandon();
@@ -678,6 +714,17 @@ pub fn qwen4MtpForwardBatched(
     const hc: c_int = @intCast(cfg.hc_count);
     const hidden: c_int = @intCast(cfg.hidden_size);
     const N: c_int = @intCast(rows.len);
+    // The merged batch's ablation: the one request profile tiled across lanes (the fused kernel projects each
+    // lane's rows with its own tiled basis rows); per-lane slices ablate the attention outputs below.
+    var armed_buf: ablate.Armed = undefined;
+    var have_armed = false;
+    defer if (have_armed) armed_buf.deinit();
+    const armed: ?*const ablate.Armed = mtp_barm: {
+        const ab = ablation orelse break :mtp_barm null;
+        armed_buf = (try ablate.armBroadcastForward(self.allocator, self.s, ab, N)) orelse break :mtp_barm null;
+        have_armed = true;
+        break :mtp_barm &armed_buf;
+    };
     var seqs: [MAX_BATCH_ROWS]c_int = undefined;
     var s_max: c_int = 0;
     for (rows, 0..) |r, i| {
@@ -718,8 +765,14 @@ pub fn qwen4MtpForwardBatched(
     defer _ = mlx.mlx_array_free(e);
     const en = try self.rmsNorm(e, m.pre_norm_emb);
     defer _ = mlx.mlx_array_free(en);
-    const ep = try self.mtpProjectionRows(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b, false);
+    var ep = try self.mtpProjectionRows(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b, false);
     defer _ = mlx.mlx_array_free(ep);
+    // The head's embedding injection ablated across the batch (all/band-from-0 modes), like the solo arm.
+    if (armed) |aa| if (ablate.allLayers(aa) and ablate.hitsEmbedding(aa)) {
+        const ab_ep = try ablate.apply(ep, aa, self.s);
+        _ = mlx.mlx_array_free(ep);
+        ep = ab_ep;
+    };
     const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden);
     defer _ = mlx.mlx_array_free(hn);
     var hn4 = mlx.mlx_array_new();
@@ -781,7 +834,20 @@ pub fn qwen4MtpForwardBatched(
             try mlx.check(mlx.mlx_slice(&h_i, h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seqs[i], hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
             var pre = try self.hcRead(h_i, &lw.hc_attn.?, 1, seqs[i]);
             defer pre.deinit();
-            const ao = try self.qwen4AttnWith(slot_ptrs[i], pre.mixed, &fa, &r.st.entry, li, @intCast(r.st.seq_offset), r.st.pos_base, 1, seqs[i], seqs[i] > 1);
+            var ao = try self.qwen4AttnWith(slot_ptrs[i], pre.mixed, &fa, &r.st.entry, li, @intCast(r.st.seq_offset), r.st.pos_base, 1, seqs[i], seqs[i] > 1);
+            // Lane i's attention delta, its own basis rows.
+            var ao_abl: ?mlx.mlx_array = null;
+            defer if (ao_abl) |a2| {
+                _ = mlx.mlx_array_free(a2);
+            };
+            if (ablation) |ab| if (try ablate.armSlot(self.allocator, self.s, ab, i)) |armed_lane| {
+                var lane = armed_lane;
+                defer lane.deinit();
+                if (ablate.allLayers(&lane)) {
+                    ao_abl = try ablate.apply(ao, &lane, self.s);
+                    ao = ao_abl.?;
+                }
+            };
             defer _ = mlx.mlx_array_free(ao);
             h_i = try self.hcWrite(h_i, ao, pre.inj, 1, seqs[i]);
             const pre2 = try self.hcRead(h_i, &lw.hc_mlp.?, 1, seqs[i]);
@@ -805,7 +871,20 @@ pub fn qwen4MtpForwardBatched(
         var mo_i = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(mo_i);
         try mlx.check(mlx.mlx_slice(&mo_i, mo_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seqs[i], msh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-        h_parts[i] = try self.hcWrite(h_parts[i], mo_i, mlp_inj[i], 1, seqs[i]);
+        var mo_eff = mo_i;
+        var mo_abl: ?mlx.mlx_array = null;
+        defer if (mo_abl) |a2| {
+            _ = mlx.mlx_array_free(a2);
+        };
+        if (ablation) |ab| if (try ablate.armSlot(self.allocator, self.s, ab, i)) |armed_lane| {
+            var lane = armed_lane;
+            defer lane.deinit();
+            if (ablate.allLayers(&lane)) {
+                mo_abl = try ablate.apply(mo_i, &lane, self.s);
+                mo_eff = mo_abl.?;
+            }
+        };
+        h_parts[i] = try self.hcWrite(h_parts[i], mo_eff, mlp_inj[i], 1, seqs[i]);
     }
     for (rows, 0..) |r, i| {
         qwen4MtpAdvance(&r.st.cache, &r.st.seq_offset, seqs[i]);
@@ -884,6 +963,32 @@ pub fn qwen4MtpForwardBatched(
 }
 
 pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, place: ?*const HeadPlace) !Qwen4MtpOut {
+    return self.qwen4MtpForwardLiveArmed(m, live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, place, null);
+}
+
+/// The direct variant for an ALREADY-ARMED ablation (per-lane slices reuse one armed basis); null = none.
+pub fn qwen4MtpForwardOnAblArmed(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, armed: *const ablate.Armed) !Qwen4MtpOut {
+    const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
+    var live = qwen4MtpLiveState(st);
+    return self.qwen4MtpForwardLiveArmed(m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, null, armed);
+}
+
+pub fn qwen4MtpForwardLiveAbl(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, place: ?*const HeadPlace, ablation: ?*const abi.Ablation) !Qwen4MtpOut {
+    var armed_buf: ablate.Armed = undefined;
+    var have_armed = false;
+    defer if (have_armed) armed_buf.deinit();
+    const armed: ?*const ablate.Armed = mtp_arm: {
+        const ab = ablation orelse break :mtp_arm null;
+        const sh = mlx.getShape(stream_prev);
+        if (sh.len != 3) return error.MtpHeadStreamShape;
+        armed_buf = (try ablate.armFromForward(self.allocator, self.s, ab, sh[0])) orelse break :mtp_arm null;
+        have_armed = true;
+        break :mtp_arm &armed_buf;
+    };
+    return self.qwen4MtpForwardLiveArmed(m, live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, place, armed);
+}
+
+pub fn qwen4MtpForwardLiveArmed(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, place: ?*const HeadPlace, armed_abl: ?*const ablate.Armed) !Qwen4MtpOut {
     qwen4_mtp_head_graphs += 1;
     self.fwd_gen +%= 1; // per-forward QSA scratch key
     const cfg = &self.config;
@@ -907,8 +1012,14 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     defer _ = mlx.mlx_array_free(e);
     const en = try self.rmsNorm(e, m.pre_norm_emb);
     defer _ = mlx.mlx_array_free(en);
-    const ep = try self.qmatmul(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
+    var ep = try self.qmatmul(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
     defer _ = mlx.mlx_array_free(ep);
+    // The head's embedding injection ablated like the trunk's embedding (all/band-from-0 modes).
+    if (armed_abl) |aa| if (ablate.allLayers(aa) and ablate.hitsEmbedding(aa)) {
+        const ab_ep = try ablate.apply(ep, aa, self.s);
+        _ = mlx.mlx_array_free(ep);
+        ep = ab_ep;
+    };
     const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden); // ONE rms over all hc*H
     defer _ = mlx.mlx_array_free(hn);
     const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
@@ -951,7 +1062,16 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
         .linear => return error.MtpLayerNotAttention,
     };
     defer _ = mlx.mlx_array_free(attn_out);
-    h = try self.hcWrite(h, attn_out, pre.inj, batch, seq_len);
+    var attn_eff = attn_out;
+    var attn_abl: ?mlx.mlx_array = null;
+    defer if (attn_abl) |a2| {
+        _ = mlx.mlx_array_free(a2);
+    };
+    if (armed_abl) |aa| if (ablate.allLayers(aa)) {
+        attn_abl = try ablate.apply(attn_out, aa, self.s);
+        attn_eff = attn_abl.?;
+    };
+    h = try self.hcWrite(h, attn_eff, pre.inj, batch, seq_len);
     var pre2 = try self.hcRead(h, &lw.hc_mlp.?, batch, seq_len);
     defer pre2.deinit();
     const mlp_out = switch (lw.mlp) {
@@ -959,7 +1079,16 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
         .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
     };
     defer _ = mlx.mlx_array_free(mlp_out);
-    h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len);
+    var mlp_eff = mlp_out;
+    var mlp_abl: ?mlx.mlx_array = null;
+    defer if (mlp_abl) |a2| {
+        _ = mlx.mlx_array_free(a2);
+    };
+    if (armed_abl) |aa| if (ablate.allLayers(aa)) {
+        mlp_abl = try ablate.apply(mlp_out, aa, self.s);
+        mlp_eff = mlp_abl.?;
+    };
+    h = try self.hcWrite(h, mlp_eff, pre2.inj, batch, seq_len);
     qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
 
     // History append wants the stream and nothing else: the mixer read and
@@ -2044,9 +2173,13 @@ test "qwen4MtpResetOwned: a non-MTP request leaves the head untouched" {
 }
 
 pub fn qwen4MtpForwardPlacedOn(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *const HeadPlace, project: Qwen4MtpProject) !Qwen4MtpOut {
+    return self.qwen4MtpForwardPlacedOnAbl(st, stream_prev, token_ids_in, place, project, null);
+}
+
+pub fn qwen4MtpForwardPlacedOnAbl(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *const HeadPlace, project: Qwen4MtpProject, ablation: ?*const abi.Ablation) !Qwen4MtpOut {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveState(st);
-    return self.qwen4MtpForwardLive(m, &live, stream_prev, token_ids_in, 0, null, project, place);
+    return self.qwen4MtpForwardLiveAbl(m, &live, stream_prev, token_ids_in, 0, null, project, place, ablation);
 }
 
 test "qwen4 MTP head: last-row and no-logits projections match the full block (QWEN4_TEST_MODEL)" {

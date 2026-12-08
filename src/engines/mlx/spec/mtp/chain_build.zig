@@ -10,6 +10,7 @@ const Transformer = transformer_mod.Transformer;
 const Generator = @import("../../generate/generator.zig").Generator;
 const MAX_ROUND_DRAFTS = @import("../mtp_head_ref.zig").MAX_ROUND_DRAFTS;
 const MtpHeadRef = @import("../mtp_head_ref.zig").MtpHeadRef;
+const plugin_head = @import("../../plugin/head.zig");
 const MtpPreDraft = @import("chain.zig").MtpPreDraft;
 const SamplingParams = @import("../../sampling/params.zig").SamplingParams;
 const argmaxStepProposal = @import("../../sampling/spec_sampling.zig").argmaxStepProposal;
@@ -59,7 +60,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             try self.mtpPaddedHistoryAppend(chain);
         }
         var step_out = if (chain.place) |*place|
-            try head.forwardPlaced(mc, prev_tok_arr, h_prev_arg, place, want)
+            try head.forwardPlacedAbl(mc, prev_tok_arr, h_prev_arg, place, want, self.ctx.ablation)
         else if (i == 0 and self.mtp_hist_stash != null) blk: {
             // Deferred history append (stashed at the END of the
             // previous round, Phase 5a) merged into this chain's first
@@ -557,7 +558,13 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
                 .pos_offset = mtpBatchHeadPosition(st.pos_base, st.seq_offset),
             };
         }
-        const outs = try modules.call("qwen4_mtp_forward_batched", .{ xfm, rows[0..n], project, to });
+        // The lead generator's request-level ablation, as the trunk's `abi.Ablation` view; the batched head
+        // broadcasts it across the merged lanes (`qwen4MtpForwardBatchedAbl` -> `armBroadcastForward`), matching
+        // each solo lane's own rows.
+        var lead_abl_buf: plugin_head.HeadAblation = .{};
+        defer lead_abl_buf.deinit();
+        const lead_abl = try lead_abl_buf.init(&.{gens[0].ctx.ablation});
+        const outs = try modules.call("qwen4_mtp_forward_batched", .{ xfm, rows[0..n], project, to, lead_abl });
         defer {
             for (outs) |out| {
                 if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);

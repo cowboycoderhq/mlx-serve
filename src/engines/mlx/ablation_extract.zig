@@ -1477,10 +1477,8 @@ fn captureLastRowsMulti(
         try mlx.check(mlx.mlx_astype(&cap_f32, .{ .ctx = c.ctx }, .float32, stream));
         try mlx.check(mlx.mlx_array_eval(cap_f32));
         const n_elems: usize = mlx.mlx_array_size(cap_f32);
-        if (n_elems < hidden) return error.CaptureShapeMismatch;
         const raw = mlx.mlx_array_data_float32(cap_f32) orelse return error.CaptureFailed;
-        const dst = try gpa.alloc(f32, hidden);
-        @memcpy(dst, raw[n_elems - hidden .. n_elems]);
+        const dst = try collapseLastRow(gpa, xfm, cap_f32, raw[0..n_elems], n_elems, hidden);
         rows[li] = dst;
         filled += 1;
     }
@@ -2556,12 +2554,38 @@ fn captureLastRowWithSystem(
     try mlx.check(mlx.mlx_array_eval(cap_f32));
 
     const n_elems: usize = mlx.mlx_array_size(cap_f32);
-    if (n_elems < hidden) return error.CaptureShapeMismatch;
     const raw = mlx.mlx_array_data_float32(cap_f32) orelse return error.CaptureFailed;
-    const last_off = n_elems - hidden;
-    const row = try gpa.alloc(f32, hidden);
-    @memcpy(row, raw[last_off .. last_off + hidden]);
-    return row;
+    return collapseLastRow(gpa, xfm, cap_f32, raw[0..n_elems], n_elems, hidden);
+}
+
+/// The captured layer's LAST-row activation, as the extractor consumes it. A trunk whose residual stream is wide
+/// (qwen4_exp's hyper-connections: the capture IS `[B, S, hc*hidden]`) is collapsed to the `hidden`-wide
+/// representation the hyper-connection mixer reads: the last row's `hc` streams, averaged. Straight `hidden`-wide
+/// trunks pass through; anything else is refused by name.
+fn collapseLastRow(gpa: Allocator, xfm: *Transformer, cap_f32: mlx.mlx_array, raw: []const f32, n_elems: usize, hidden: usize) ![]f32 {
+    const sh = mlx.getShape(cap_f32);
+    if (sh.len < 2) return error.CaptureShapeMismatch;
+    const row_w: usize = @intCast(sh[sh.len - 1]);
+    const hc: usize = @intCast(@max(@as(i64, 1), xfm.config.hc_count));
+    if (row_w == hc * hidden and hc > 1) {
+        if (n_elems < hc * hidden) return error.CaptureShapeMismatch;
+        const off = n_elems - hc * hidden;
+        const blk = raw[off .. off + hc * hidden];
+        const dst = try gpa.alloc(f32, hidden);
+        @memset(dst, 0);
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(hc));
+        for (0..hc) |c| for (0..hidden) |d| {
+            dst[d] += blk[c * hidden + d] * inv;
+        };
+        return dst;
+    }
+    if (row_w == hidden) {
+        if (n_elems < hidden) return error.CaptureShapeMismatch;
+        const dst = try gpa.alloc(f32, hidden);
+        @memcpy(dst, raw[n_elems - hidden .. n_elems]);
+        return dst;
+    }
+    return error.CaptureShapeMismatch;
 }
 
 pub fn computeMeanDiff(pos: []const []const f32, neg: []const []const f32, out: []f32) !void {

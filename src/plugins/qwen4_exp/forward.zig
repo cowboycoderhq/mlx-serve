@@ -22,6 +22,7 @@ const prefillEvalCadenceApplies = @import("../../engines/mlx/eval_cadence.zig").
 const prefillEvalCadenceFor = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceFor;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
+const ablate = @import("ablate.zig");
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
@@ -78,7 +79,8 @@ pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, 
     for (token_rows, ctxs) |tokens, ctx| {
         const shape = mlx.getShape(tokens);
         if (shape.len != 2 or shape[0] != 1 or shape[1] < 1 or ctx.ssm_entries == null or ctx.mrope_pos != null or ctx.vision_embeddings != null or
-            ctx.capture_hidden != null or ctx.capture_hidden_all != null or ctx.capture_stream_all != null or ctx.capture_layers != null or ctx.batch_slots != null)
+            ctx.capture_hidden != null or ctx.capture_hidden_all != null or ctx.capture_stream_all != null or ctx.capture_layers != null or ctx.batch_slots != null or
+            ctx.ablation != null or ctx.abi_ablation != null)
         {
             return false;
         }
@@ -526,6 +528,29 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     self.spec_capture_ssm = ctx.capture_ssm_seq;
     defer self.spec_capture_ssm = false;
 
+    // The input's batch (tokens `[B, S]`, or an inbound stream `[B, S, hc*hidden]`): the armed ablation needs the
+    // slot count before anything is built.
+    const in_batch: c_int = if (stream_in) |st| mlx.getShape(st)[0] else blk: {
+        const ts = mlx.getShape(token_ids);
+        if (ts.len < 1) return error.BatchShape;
+        break :blk ts[0];
+    };
+
+    // The forward's armed ablation (`abi.Forward.ablation`): fused multi-rank subspace projection at every residual
+    // write it names. Zero graph cost when no forward carries one (`abi_ablation == null`).
+    var armed_buf: ablate.Armed = undefined;
+    var have_armed = false;
+    defer if (have_armed) armed_buf.deinit();
+    const armed_abl: ?*const ablate.Armed = abl_arm: {
+        const ab = ctx.abi_ablation orelse break :abl_arm null;
+        armed_buf = if (ctx.abi_ablation_slot) |si|
+            (try ablate.armSlot(self.allocator, self.s, ab, si)) orelse break :abl_arm null
+        else
+            (try ablate.armFromForward(self.allocator, self.s, ab, in_batch)) orelse break :abl_arm null;
+        have_armed = true;
+        break :abl_arm &armed_buf;
+    };
+
     var h = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(h);
     if (stream_in) |st| {
@@ -539,6 +564,13 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             emb = try self.applyVisionEmbeddingsWith(ctx, emb, token_ids);
         }
         defer _ = mlx.mlx_array_free(emb);
+        // Band/open-ended ablation entering at the embedding (band starts at layer 0):
+        // project the subspace out of the `[B, S, hidden]` embeddings before the hyper-connection tile.
+        if (armed_abl) |aa| if (ablate.hitsEmbedding(aa)) {
+            const ab_emb = try ablate.apply(emb, aa, self.s);
+            _ = mlx.mlx_array_free(emb);
+            emb = ab_emb;
+        };
         const reps = [_]c_int{ 1, 1, hc };
         try mlx.check(mlx.mlx_tile(&h, emb, &reps, 3, self.s));
     }
@@ -583,6 +615,23 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
         if (lw.ple) |*pw| {
             try self.hcFlush(&h, batch, seq_len, &pending);
+            // Band entry (`layer_lo > 0`, `layer_idx == layer_lo`): flush the deferred hyper-connection writes,
+            // then project the whole stream `[B, S, hc*hidden] -> [B, S*hc, hidden]` in ONE fused dispatch and
+            // reshape back — the incoming residual enters the band ablated.
+            if (armed_abl) |aa| if (ablate.bandEntryAt(aa, layer_idx)) {
+                try self.hcFlush(&h, batch, seq_len, &pending);
+                var h_flat = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(h_flat);
+                try mlx.check(mlx.mlx_reshape(&h_flat, h, &[_]c_int{ batch, seq_len * hc, @intCast(cfg.hidden_size) }, 3, self.s));
+                const ablated_flat = try ablate.apply(h_flat, aa, self.s);
+                _ = mlx.mlx_array_free(h_flat);
+                var h_back = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(h_back);
+                try mlx.check(mlx.mlx_reshape(&h_back, ablated_flat, &[_]c_int{ batch, seq_len, hc * @as(c_int, @intCast(cfg.hidden_size)) }, 3, self.s));
+                _ = mlx.mlx_array_free(ablated_flat);
+                _ = mlx.mlx_array_free(h);
+                h = h_back;
+            };
             const add = try self.pleForward(ctx, h, token_ids, pw, entry, layer_idx, batch, seq_len);
             defer _ = mlx.mlx_array_free(add);
             var h_ple = mlx.mlx_array_new();
@@ -613,7 +662,18 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             Qwen4Trace.set(&tr.inj_attn, pre.inj);
             Qwen4Trace.set(&tr.attn_out, attn_out);
         };
-        if (si.hc) h = try self.hcWrite(h, attn_out, pre.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+        // The layer's attention delta ablated before its hyper-connection write when the layer is active
+        // (band member, or the single `target_layer`).
+        var attn_eff = attn_out;
+        var attn_abl: ?mlx.mlx_array = null;
+        defer if (attn_abl) |a2| {
+            _ = mlx.mlx_array_free(a2);
+        };
+        if (armed_abl) |aa| if (ablate.hitsLayer(aa, layer_idx)) {
+            attn_abl = try ablate.apply(attn_out, aa, self.s);
+            attn_eff = attn_abl.?;
+        };
+        if (si.hc) h = try self.hcWrite(h, attn_eff, pre.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, attn_eff, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
 
@@ -631,7 +691,17 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             Qwen4Trace.set(&tr.inj_mlp, pre2.inj);
             Qwen4Trace.set(&tr.mlp_out, mlp_out);
         };
-        if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        // The layer's MLP delta, same treatment.
+        var mlp_eff = mlp_out;
+        var mlp_abl: ?mlx.mlx_array = null;
+        defer if (mlp_abl) |a2| {
+            _ = mlx.mlx_array_free(a2);
+        };
+        if (armed_abl) |aa| if (ablate.hitsLayer(aa, layer_idx)) {
+            mlp_abl = try ablate.apply(mlp_out, aa, self.s);
+            mlp_eff = mlp_abl.?;
+        };
+        if (si.hc) h = try self.hcWrite(h, mlp_eff, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_eff, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);

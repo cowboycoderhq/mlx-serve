@@ -129,9 +129,13 @@ pub fn forwardRowAxisVerify(
 ) !void {
     std.debug.assert(token_rows.len == ctxs.len);
     std.debug.assert(out_logits.len >= token_rows.len and out_last.len >= token_rows.len and out_all.len >= token_rows.len);
-    // qwen4_exp's grouped verify runs on its trunk module (a single row keeps the plugin forward below), owed PLE work
-    // settled first.
-    if (token_rows.len > 1) if (intree.inner(self)) |t| {
+    // qwen4_exp's grouped verify runs on its trunk module (a single row keeps the plugin forward below), owed PLE
+    // work settled first. An ablated request runs the plugin forward per row (the trunk fast path's joined
+    // projections have no per-slot ablation seam).
+    if (token_rows.len > 1 and blk: {
+        for (ctxs) |c| if (c.ablation != null or c.abi_ablation != null) break :blk false;
+        break :blk true;
+    }) if (intree.inner(self)) |t| {
         try self.flushDeferredPleGroup(ctxs);
         return modules.call("qwen4_row_axis_verify", .{ t, token_rows, ctxs, out_logits, out_last, out_all, row_ns, rollback_out });
     };

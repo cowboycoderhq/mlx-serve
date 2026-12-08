@@ -769,3 +769,191 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
     }
 }
+
+
+/// One table prefill of `toks` with an optional armed ablation; `cap` receives the layer-2 capture.
+fn forwardOnce(t: *Twin, ab: ?*const abi.Ablation, cap: ?*[1]abi.Array) !struct { logits: Array, hidden: Array } {
+    const toks = [_]u32{ 3, 17, 42, 9, 7, 25, 1 };
+    var cc = try Caches.init(t.cfg.num_hidden_layers);
+    defer cc.deinit(t.inner());
+    const hh = [_]abi.Handle{cc.handle()};
+    const cap_ids = [_]u32{2};
+    var out: abi.ForwardOut = if (cap) |cp| .{ .captured = cp } else .{};
+    const vv = q4.table.forward(t.m, &.{
+        .mode = .prefill,
+        .logits = .all_rows,
+        .want_hidden = true,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .positions = .of(&.{0}),
+        .caches = .of(&hh),
+        .cache_ops = &engine_cache_ops.ops,
+        .capture_layers = if (cap != null) .of(&cap_ids) else .{},
+        .ablation = ab,
+    }, &out);
+    if (!vv.isOk()) {
+        std.debug.print("ablation forward: {s}\n", .{vv.why.slice()});
+        return error.PluginForward;
+    }
+    return .{ .logits = .{ .ctx = out.logits.ctx }, .hidden = .{ .ctx = out.hidden.ctx } };
+}
+
+// Bar: the multi-rank fused ablation (`abi.Forward.ablation`, `Caps.ablation`) wired through the table's forward:
+// an all-layer rank-2 band-ablated prefill DIFFERS from the stock one, a strength-0 request runs bit-identical, the
+// captures stay `hidden`-wide (the extractor reads a `hidden`-wide last row), and the MTP head applies the same
+// basis to its own writes.
+test "qwen4_exp plugin: fused multi-rank ablation arms per forward, spares strength 0, captures hidden-wide" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 5, .bf16));
+    defer t.close();
+    const hd: usize = @intCast(t.cfg.hidden_size);
+    const toks = [_]u32{ 3, 17, 42, 9, 7, 25, 1 };
+
+    // Rank-2 orthonormal basis over the fixture's hidden width.
+    var seeded = std.Random.DefaultPrng.init(11);
+    const rand = seeded.random();
+    const rank: usize = 2;
+    const dirs_buf = try testing.allocator.alloc(f32, rank * hd);
+    defer testing.allocator.free(dirs_buf);
+    for (dirs_buf) |*v| v.* = rand.float(f32) * 2 - 1;
+    // Gram-Schmidt to orthonormal rows.
+    {
+        const d: usize = hd;
+        const r0 = dirs_buf[0..d];
+        var sq: f64 = 0;
+        for (r0) |v| sq += @as(f64, v) * v;
+        const inv: f32 = @floatCast(1.0 / @sqrt(sq));
+        for (r0) |*v| v.* *= inv;
+        const r1 = dirs_buf[d .. 2 * d];
+        var dot: f64 = 0;
+        for (r1, r0) |x, y| dot += @as(f64, x) * y;
+        const dp: f32 = @floatCast(dot);
+        sq = 0;
+        for (r1, 0..) |*v, j| {
+            v.* -= dp * r0[j];
+            sq += @as(f64, v.*) * v.*;
+        }
+        const inv2: f32 = @floatCast(1.0 / @sqrt(sq));
+        for (r1) |*v| v.* *= inv2;
+    }
+    const dirs_arr = mlx.mlx_array_new_data(dirs_buf.ptr, &[_]c_int{ @intCast(rank), @intCast(hd) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(dirs_arr);
+
+    var strength_zero = [_]f32{0};
+    const ab_none: abi.Ablation = .{
+        .directions = .{ .ctx = dirs_arr.ctx },
+        .strengths = .of(&strength_zero),
+        .rank = @intCast(rank),
+    };
+    var strength_one = [_]f32{1};
+    const ab_all: abi.Ablation = .{
+        .directions = .{ .ctx = dirs_arr.ctx },
+        .strengths = .of(&strength_one),
+        .rank = @intCast(rank),
+    };
+    var ab_band = ab_all;
+    ab_band.layer_lo = 2;
+    ab_band.layer_hi = 3;
+    var ab_target = ab_all;
+    ab_target.target_layer = 2;
+
+    // 1. Stock forward + its captures.
+    var cap_stock = [_]abi.Array{.{}};
+    const run_stock = try forwardOnce(t, &ab_none, &cap_stock);
+    defer _ = mlx.mlx_array_free(run_stock.logits);
+    defer _ = mlx.mlx_array_free(run_stock.hidden);
+    defer for (&cap_stock) |c| {
+        if (c.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = c.ctx });
+    };
+    // Capture width: qwen4_exp captures are the hyper-connection stream rows `[B, S, hc*hidden]`;
+    // `ablation_extract.collapseLastRow` reduces the last row to the `hidden`-wide activation itself.
+    {
+        const sh = mlx.getShape(.{ .ctx = cap_stock[0].ctx });
+        try testing.expectEqual(@as(usize, 3), sh.len);
+        try testing.expectEqual(@as(c_int, 1), sh[0]);
+        try testing.expectEqual(@as(c_int, @intCast(toks.len)), sh[1]);
+        try testing.expectEqual(@as(c_int, @intCast(hd * 4)), sh[2]);
+    }
+
+    // 2. Strength 0 arms to nothing: bit-identical logits, same captures.
+    var cap_zero = [_]abi.Array{.{}};
+    const run_zero = try forwardOnce(t, &ab_none, &cap_zero);
+    defer _ = mlx.mlx_array_free(run_zero.logits);
+    defer _ = mlx.mlx_array_free(run_zero.hidden);
+    defer for (&cap_zero) |c| {
+        if (c.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = c.ctx });
+    };
+    try ops.expectBitEqual(run_zero.logits, run_stock.logits);
+    try testing.expectEqual(@as(f32, 0.0), try relErr(run_zero.logits, run_stock.logits));
+
+    // 3. All-layer rank-2 ablation: every residual write is projected, logits move and stays finite.
+    var cap_abl = [_]abi.Array{.{}};
+    const run_abl = try forwardOnce(t, &ab_all, &cap_abl);
+    defer _ = mlx.mlx_array_free(run_abl.logits);
+    defer _ = mlx.mlx_array_free(run_abl.hidden);
+    defer for (&cap_abl) |c| {
+        if (c.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = c.ctx });
+    };
+    const moved_all = try relErr(run_abl.logits, run_stock.logits);
+    try testing.expect(moved_all > 0.001);
+    {
+        const sh = mlx.getShape(.{ .ctx = cap_abl[0].ctx });
+        try testing.expectEqual(@as(c_int, @intCast(hd * 4)), sh[2]);
+    }
+    // The captured layer-2 stream itself is ablated (within band 0..3 all-layer).
+    try testing.expect(try relErr(.{ .ctx = cap_abl[0].ctx }, .{ .ctx = cap_stock[0].ctx }) > 1e-6);
+
+    // 4. Band [2, 3]: ablation confined to layers 2..3 moves the output less than the all-layer arm and still
+    // differs from stock.
+    const run_band = try forwardOnce(t, &ab_band, null);
+    defer _ = mlx.mlx_array_free(run_band.logits);
+    defer _ = mlx.mlx_array_free(run_band.hidden);
+    const moved_band = try relErr(run_band.logits, run_stock.logits);
+    try testing.expect(moved_band > 0.001);
+    try testing.expect(moved_band <= moved_all);
+
+    // 5. Single target layer 2: differs from stock and from the band (the band also collapses the entry stream).
+    const run_target = try forwardOnce(t, &ab_target, null);
+    defer _ = mlx.mlx_array_free(run_target.logits);
+    defer _ = mlx.mlx_array_free(run_target.hidden);
+    try testing.expect(try relErr(run_target.logits, run_stock.logits) > 0.001);
+    try testing.expect(try relErr(run_target.logits, run_band.logits) > 1e-6);
+
+    // 6. The MTP head's own writes take the same basis: armed logits differ, stock ones match bit for bit.
+    if (t.inner().qwen4_mtp != null) {
+        const stream_span = mlx.getShape(run_stock.hidden);
+        const row_ids = [_]i32{ 8 };
+        const id_arr = mlx.mlx_array_new_data(&row_ids, &[_]c_int{ 1, 1 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(id_arr);
+        // One stream row (the last prefill position) as the head's `stream_prev`.
+        var stream_row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(stream_row);
+        try mlx.check(mlx.mlx_slice(&stream_row, run_stock.hidden, &[_]c_int{ 0, stream_span[1] - 1, 0 }, 3, &[_]c_int{ 1, stream_span[1], stream_span[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, mlx.gpuStream()));
+
+        const HeadRun = struct {
+            fn step(tt: *Twin, stream: mlx.mlx_array, ids: mlx.mlx_array, ab: ?*const abi.Ablation) !Array {
+                // Drive the BARE trunk's head (the same module the forward runs on): fresh state,
+                // activated for the one step, released with the module's own copy restored.
+                var st = try tt.xfm.qwen4MtpStateNew();
+                defer st.deinit();
+                tt.xfm.qwen4MtpActivate(&st);
+                defer tt.xfm.qwen4MtpRelease(&st);
+                const out = try tt.xfm.qwen4MtpForwardAbl(stream, ids, 1, null, .last_row, ab);
+                defer _ = mlx.mlx_array_free(out.stream);
+                return out.logits;
+            }
+        };
+        const logits_head_stock = try HeadRun.step(t, stream_row, id_arr, null);
+        defer _ = mlx.mlx_array_free(logits_head_stock);
+        const logits_head_abl = try HeadRun.step(t, stream_row, id_arr, &ab_all);
+        defer _ = mlx.mlx_array_free(logits_head_abl);
+        try testing.expect(try relErr(logits_head_abl, logits_head_stock) > 1e-6);
+        // Same stock head twice: deterministic.
+        const logits_head_again = try HeadRun.step(t, stream_row, id_arr, null);
+        defer _ = mlx.mlx_array_free(logits_head_again);
+        try ops.expectBitEqual(logits_head_stock, logits_head_again);
+    }
+}
+

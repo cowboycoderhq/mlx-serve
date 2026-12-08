@@ -101,6 +101,9 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         .batch_slots = ctxs,
         .batch_rope_offsets = rope_offset_arr,
         .ple_defer = true,
+        // A batched forward's ablation rides whole (`[n * rank, hidden]` rows over the merged batch); the fused
+        // kernel projects each slot's rows with its own basis.
+        .abi_ablation = ctxs[0].abi_ablation,
     };
     // A verify's captures live on the merged entries until split below.
     defer if (capture_ssm) {

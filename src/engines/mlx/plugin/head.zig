@@ -17,14 +17,14 @@ const PluginRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef.PluginRef;
 const Bound = @import("driver.zig").Bound;
 const ablation_req = @import("../../../sdk/request/ablation.zig");
 
-const HeadAblation = struct {
+pub const HeadAblation = struct {
     abl: abi.Ablation = .{},
     strengths: [mtp_mod.MAX_LANES]f32 = undefined,
     keys: [mtp_mod.MAX_LANES]u64 = undefined,
     margins: [mtp_mod.MAX_LANES]f32 = undefined,
     sharps: [mtp_mod.MAX_LANES]f32 = undefined,
 
-    fn init(self: *HeadAblation, abls: []const ?ablation_req.Request) !?*const abi.Ablation {
+    pub fn init(self: *HeadAblation, abls: []const ?ablation_req.Request) !?*const abi.Ablation {
         const first = for (abls) |opt| {
             if (opt) |a| if (a.strength > 0 and a.target_layer < 0) break a;
         } else return null;
@@ -131,7 +131,7 @@ const HeadAblation = struct {
         return &self.abl;
     }
 
-    fn deinit(self: *HeadAblation) void {
+    pub fn deinit(self: *HeadAblation) void {
         if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
         if (self.abl.gates.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.gates.ctx });
         if (self.abl.injects.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.injects.ctx });

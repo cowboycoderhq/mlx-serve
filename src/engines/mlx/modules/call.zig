@@ -18,9 +18,9 @@ pub const fns = struct {
     // the Thunderbolt cluster's worker (`mlx-serve dist-worker`): whole models served for rank 0
     pub const cluster_worker = @import("../cluster/distributed.zig").cmdWorker;
     // qwen4_exp's MTP head, grouped verify and batched prefill on the plugin's trunk
-    pub const qwen4_mtp_forward = Trunk.qwen4MtpForward;
-    pub const qwen4_mtp_forward_placed = Trunk.qwen4MtpForwardPlaced;
-    pub const qwen4_mtp_forward_batched = Trunk.qwen4MtpForwardBatched;
+    pub const qwen4_mtp_forward = Trunk.qwen4MtpForwardAbl;
+    pub const qwen4_mtp_forward_placed = Trunk.qwen4MtpForwardPlacedAbl;
+    pub const qwen4_mtp_forward_batched = Trunk.qwen4MtpForwardBatchedAbl;
     pub const qwen4_draft_select = Trunk.qwen4DraftSelect;
     pub const qwen4_draft_shortlist = Trunk.qwen4DraftShortlist;
     pub const qwen4_draft_select_batched = Trunk.qwen4DraftSelectBatched;

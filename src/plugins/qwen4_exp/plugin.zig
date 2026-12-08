@@ -21,6 +21,7 @@ const ple = @import("ple.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const bill_mod = @import("bill.zig");
+const ablate = @import("ablate.zig");
 const fixture = @import("fixture.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
@@ -292,7 +293,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
-    const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
+    // The armed ablation this forward carries (absent on abi revisions predating it).
+    const abi_abl: ?*const abi.Ablation = if (f.size >= @offsetOf(abi.Forward, "ablation") + @sizeOf(?*const abi.Ablation)) f.ablation else null;
+    const r = if (f.mode == .batched_rows) runBatched(m, f, out, abi_abl) else runOne(m, f, out, abi_abl);
     r catch |e| {
         // The verdict text is static; the cause is only named here.
         log.err("[qwen4_exp] {s} forward failed: {s} (slots={d} rows={d}, mlx latch: {s})\n", .{ @tagName(f.mode), @errorName(e), slots, f.rows, mlx.peekErrorName() orelse "none" });
@@ -322,7 +325,7 @@ fn shapeLogits(m: *Model, logits: Array, all: bool) !Array {
     return out;
 }
 
-fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, abi_abl: ?*const abi.Ablation) !void {
     const sc = try slotCaches(m, f, 0);
     const ids = try tokenArray(f, 1);
     defer _ = mlx.mlx_array_free(ids);
@@ -362,6 +365,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         .skip_lm_head = f.logits == .none,
         .ple_defer = f.defer_host,
         .ple_pending = r.pending,
+        .abi_ablation = abi_abl,
     };
     r.pending = null;
     defer {
@@ -399,19 +403,23 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
 
 /// One row per slot at its own position: the batched GDN tick when every slot's recurrent state is live (the
 /// engine's gate), else each slot's serial step.
-fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, abi_abl: ?*const abi.Ablation) !void {
     const n = f.positions.len;
     if (n == 0 or n > MAX_BATCH_ROWS) return error.BatchShape;
-    if (f.rows > 1) return runBatchedVerify(m, f, out);
+    if (f.rows > 1) return runBatchedVerify(m, f, out, abi_abl);
     if (f.ids.ctx != null or f.tokens.len != n) return error.BatchShape;
     var caches: [MAX_BATCH_ROWS]SlotCaches = undefined;
     var offsets: [MAX_BATCH_ROWS]usize = undefined;
     var cpos: [MAX_BATCH_ROWS]u32 = undefined;
     var ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
     var ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+    // A multi-slot request's armed ablation is whole-slot rows (`[n * rank, hidden]`): the batched-GDN fast path
+    // merges slots into one forward, so it is left to the UNABLATED case; any armed slot runs the serial per-slot
+    // loop below, each slot arming its own slice (`ablate.armSlot`).
+    const any_abl = abi_abl != null;
     for (0..n) |i| {
         caches[i] = try slotCaches(m, f, i);
-        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads };
+        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads, .abi_ablation = if (abi_abl != null and n == 1) abi_abl else null };
         cpos[i] = batchedCachePos(f, i, &ctxs[i]);
         offsets[i] = cpos[i];
         ptrs[i] = &ctxs[i];
@@ -427,7 +435,7 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         _ = mlx.mlx_array_free(h);
     };
     // The legacy tick's PLE gather defers inside it and settles once, before it returns: nothing is left owed.
-    if (n > 1 and m.trunk.batchedGdnReady(ptrs[0..n])) {
+    if (n > 1 and !any_abl and m.trunk.batchedGdnReady(ptrs[0..n])) {
         var hrows: ?[]Array = null;
         const got = try m.trunk.forwardMoeBatchedDecode(f.tokens.slice(), ptrs[0..n], cpos[0..n], if (f.want_hidden) &hrows else null);
         defer gpa.free(got);
@@ -443,6 +451,13 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         const ids = mlx.mlx_array_new_data(&id, &[_]c_int{ 1, 1 }, 2, .int32);
         defer _ = mlx.mlx_array_free(ids);
         try m.trunk.ssmGroupRelease(ptrs[i]);
+        // Slot i's own ablation rows: the trunk arms only its slice of the multi-slot request.
+        ptrs[i].abi_ablation = abi_abl;
+        ptrs[i].abi_ablation_slot = if (abi_abl != null) @intCast(i) else null;
+        defer {
+            ptrs[i].abi_ablation = null;
+            ptrs[i].abi_ablation_slot = null;
+        }
         if (f.want_hidden) {
             hidden[i] = mlx.mlx_array_new();
             made_hidden += 1;
@@ -468,7 +483,7 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
 
 /// Every slot's `[t1, drafts…]` row of `f.ids` `[N, S]` at its own position: the legacy batched verify, each
 /// recurrent row's state captured for the slot's own rollback; logits for every row, the stream at every row.
-fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, abi_abl: ?*const abi.Ablation) !void {
     const n = f.positions.len;
     if (f.ids.ctx == null) return error.BatchShape;
     var caches: [MAX_BATCH_ROWS]SlotCaches = undefined;
@@ -478,7 +493,9 @@ fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !voi
     var ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
     for (0..n) |i| {
         caches[i] = try slotCaches(m, f, i);
-        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads };
+        // The merged verify runs the trunk once at batch n: the whole multi-slot ablation rides along and the
+        // fused kernel projects each slot's rows with its own basis rows.
+        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads, .abi_ablation = abi_abl };
         cpos[i] = batchedCachePos(f, i, &ctxs[i]);
         offsets[i] = cpos[i];
         ptrs[i] = &ctxs[i];
@@ -620,6 +637,7 @@ test {
     _ = config;
     _ = bill_mod;
     _ = fixture;
+    _ = @import("ablate.zig");
     _ = @import("model_config.zig");
     _ = @import("proof_test.zig");
     _ = @import("contract.zig");

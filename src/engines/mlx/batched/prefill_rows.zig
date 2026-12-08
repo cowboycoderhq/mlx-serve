@@ -30,7 +30,10 @@ pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const eligible = !no_batched_decode and intree.inner(xfm) != null and !slot.warm and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
-        !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
+        !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL and
+        // An ablated prompt runs its own (solo) plugin forwards: the group's joint chunk forwards have no
+        // per-slot ablation seam.
+        slot.ctx.ablation == null and slot.ctx.abi_ablation == null;
     return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
 }
 

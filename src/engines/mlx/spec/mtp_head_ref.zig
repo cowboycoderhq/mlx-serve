@@ -15,6 +15,7 @@ const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ssmEntryBytes = @import("../ssm/entry.zig").ssmEntryBytes;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
 const ablation_req = @import("../../../sdk/request/ablation.zig");
+const abi = @import("../../../abi/plugin.zig");
 const testing = std.testing;
 
 
@@ -68,7 +69,7 @@ pub const MtpHeadRef = union(enum) {
     /// the merged history step after a partial accept is `1 + accepted` rows
     /// wide and a full-block mixer + 248320-wide lm_head over it is thrown
     /// away but for one row.
-    fn qwen4Step(t: *Qwen4Trunk, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int, want: mtp_mod.StepWant, mrope_ctx: ?mtp_mod.MropeContext) !mtp_mod.StepOut {
+    fn qwen4Step(t: *Qwen4Trunk, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int, want: mtp_mod.StepWant, mrope_ctx: ?mtp_mod.MropeContext, ablation: ?*const abi.Ablation) !mtp_mod.StepOut {
         // `.mixed` is NOT `.none`: a rerank draft still needs the mixer output,
         // which is the vector the lm_head consumes. `hidden_next` is the
         // PRE-mixer stream on this arm and would be a silent shape error there.
@@ -77,8 +78,14 @@ pub const MtpHeadRef = union(enum) {
             .mixed => .mixed_last_row,
             .none => .none,
         };
-        const out = try modules.call("qwen4_mtp_forward", .{ t, hidden, id_arr, rope_offset + 1, mrope_ctx, project });
+        const out = try modules.call("qwen4_mtp_forward", .{ t, hidden, id_arr, rope_offset + 1, mrope_ctx, project, ablation });
         return .{ .logits = out.logits, .hidden_next = out.stream, .rerank_x = out.mixed };
+    }
+
+    /// One Request (or null) as the trunk's `abi.Ablation` view; caller owns `buf`.
+    fn qwen4ArmRequest(buf: *plugin_head.HeadAblation, ablation: ?ablation_req.Request) !?*const abi.Ablation {
+        const abi_abl = try buf.init(&.{ablation});
+        return abi_abl;
     }
 
     /// One head forward over L positions. `.logits` returns the LAST row only,
@@ -118,13 +125,20 @@ pub const MtpHeadRef = union(enum) {
             .qwen => |h| mtp_mod.forwardWithMropeAblation(h, target, &cache.qwen, id_arr, hidden, rope_offset, want == .logits, mrope_ctx, ablation),
             .qwen4 => |t| blk: {
                 cache.activate();
-                break :blk qwen4Step(t, id_arr, hidden, rope_offset, want, mrope_ctx);
+                var abl_buf: plugin_head.HeadAblation = .{};
+                defer abl_buf.deinit();
+                const abi_abl = try qwen4ArmRequest(&abl_buf, ablation);
+                break :blk qwen4Step(t, id_arr, hidden, rope_offset, want, mrope_ctx, abi_abl);
             },
         };
     }
 
     /// One draft row past a padded history append (`HeadPlace`); qwen4 only.
     pub fn forwardPlaced(self: MtpHeadRef, cache: *MtpCacheRef, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, place: *const Qwen4Mtp.HeadPlace, want: mtp_mod.StepWant) !mtp_mod.StepOut {
+        return self.forwardPlacedAbl(cache, id_arr, hidden, place, want, null);
+    }
+
+    pub fn forwardPlacedAbl(self: MtpHeadRef, cache: *MtpCacheRef, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, place: *const Qwen4Mtp.HeadPlace, want: mtp_mod.StepWant, ablation: ?ablation_req.Request) !mtp_mod.StepOut {
         const t = switch (self) {
             .qwen, .plugin => return error.MtpPlacement,
             .qwen4 => |t| t,
@@ -135,7 +149,10 @@ pub const MtpHeadRef = union(enum) {
             .mixed => .mixed_last_row,
             .none => .none,
         };
-        const out = try modules.call("qwen4_mtp_forward_placed", .{ t, hidden, id_arr, place, project });
+        var abl_buf: plugin_head.HeadAblation = .{};
+        defer abl_buf.deinit();
+        const abi_abl = try qwen4ArmRequest(&abl_buf, ablation);
+        const out = try modules.call("qwen4_mtp_forward_placed", .{ t, hidden, id_arr, place, project, abi_abl });
         return .{ .logits = out.logits, .hidden_next = out.stream, .rerank_x = out.mixed };
     }
 
@@ -170,7 +187,7 @@ pub const MtpHeadRef = union(enum) {
                 const id_arr = mlx.mlx_array_new_data(ids_i32.ptr, &shape, 1, .int32);
                 defer _ = mlx.mlx_array_free(id_arr);
                 cache.activate();
-                const out = try qwen4Step(t, id_arr, hidden, rope_offset, .none, mrope_ctx);
+                const out = try qwen4Step(t, id_arr, hidden, rope_offset, .none, mrope_ctx, null);
                 _ = mlx.mlx_array_free(out.hidden_next);
             },
         }
@@ -486,7 +503,6 @@ pub const MtpRestored = struct { cache: MtpCacheRef, base: usize };
 
 
 test "MTP plugin head cache: each head's recurrent entry keeps what its handle sets, freed with the cache" {
-    const abi = @import("../../../abi/plugin.zig");
     const cache_ops = @import("../kv/cache_ops.zig");
     var ref = try MtpCacheRef.PluginRef.init(testing.allocator, 3);
     defer ref.deinit();
