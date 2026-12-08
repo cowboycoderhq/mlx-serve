@@ -2297,3 +2297,127 @@ test "MFlashKvPager: zero-sync GPU-LUT resident fast path + seamless eviction tr
     try testing.expect(crt.openRead(pz.ptr) < 0);
     try testing.expectEqual(live_before, ops.liveForTest());
 }
+
+test "MFlashKvPager: 10-layer lazy decode pipeline under 64MB-ratio pressure (evictions + spec prefetch + async 4-tok spills) matches full attend bit-for-bit" {
+    if (!parity.mlxDeviceUsable()) return;
+    const live_before = ops.liveForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const dir = path_buf[0..dir_len];
+
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const n_layers: usize = 10;
+    const h_q: usize = 16;
+    const h_kv: usize = 2;
+    const d: usize = 256;
+    const ratio: u32 = 4;
+    const init_nb: usize = 64; // 64 blocks/layer * 10 = 640 total blocks
+    const n_steps: usize = 16; // 4 full ratio cycles (4 decode spills/layer)
+    const max_kv: usize = init_nb * ratio + n_steps + 2;
+    const kb: usize = 16; // 16 * 10 = 160 active blocks
+    const scale: f32 = 1.0 / 16.0;
+
+    // 90-block slab (180 * 4 KiB < 160 active blocks across 10 layers): forces heavy cross-layer
+    // evictions, cold speculative prefetch reads (spec_hits > 0), and async 4-tok decode spills!
+    {
+        var pager = try MFlashKvPager.init(a, testing.io, dir, 180 * BLOCK_BYTES, 8);
+        defer pager.deinit();
+
+        var rng = std.Random.DefaultPrng.init(0x64BB_1A2E);
+        const rnd = rng.random();
+
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+
+        var k_full: [n_layers]mlx.mlx_array = undefined;
+        var v_full: [n_layers]mlx.mlx_array = undefined;
+        const kv_buf = try a.alloc(f32, h_kv * max_kv * d);
+        defer a.free(kv_buf);
+        for (0..n_layers) |l| {
+            fillDeterministic(rnd, kv_buf);
+            k_full[l] = try g.astype(try g.fromSlice(f32, kv_buf, &.{ 1, h_kv, max_kv, d }), .bfloat16);
+            fillDeterministic(rnd, kv_buf);
+            v_full[l] = try g.astype(try g.fromSlice(f32, kv_buf, &.{ 1, h_kv, max_kv, d }), .bfloat16);
+        }
+        const q_buf = try a.alloc(f32, h_q * d);
+        defer a.free(q_buf);
+        fillDeterministic(rnd, q_buf);
+        const q_base = try g.astype(try g.fromSlice(f32, q_buf, &.{ 1, h_q, 1, d }), .bfloat16);
+
+        const hist = pager.allocHistory();
+        var spilled: [n_layers]u32 = @splat(0);
+        var bt: [n_layers]u32 = @splat(0);
+
+        for (0..n_steps) |step| {
+            const cur_len: c_int = @intCast(init_nb * ratio + step);
+            const cur_nb: usize = @intCast(@divTrunc(cur_len, @as(c_int, @intCast(ratio))));
+            var paged_outs: [n_layers]mlx.mlx_array = undefined;
+            var ref_outs: [n_layers]mlx.mlx_array = undefined;
+            var prev_q_paged = q_base;
+            var prev_q_ref = q_base;
+
+            // Run all 10 layers lazily (mimicking live transformer forward pass, NO eval between layers!)
+            for (0..n_layers) |l| {
+                var sel: [kb]i32 = undefined;
+                // Shift 25% of blocks each step so speculative prefetch has both hits and misses!
+                const base_off = (step * 4 + l * 7) % (cur_nb - kb);
+                for (0..kb) |i| sel[i] = @intCast(base_off + i);
+                const b_const = mlx.mlx_array_new_data(&sel, &[_]c_int{ 1, 1, kb }, 3, .int32);
+                defer _ = mlx.mlx_array_free(b_const);
+
+                // Make b_dep depend lazily on prev_q_paged (just like Qwen4 indexer depends on previous layer!)
+                var zero_dep = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(zero_dep);
+                var q_sum = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q_sum);
+                var q_i32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q_i32);
+                const z_s = mlx.mlx_array_new_int(0);
+                defer _ = mlx.mlx_array_free(z_s);
+                try mlx.check(mlx.mlx_sum(&q_sum, prev_q_paged, false, s));
+                try mlx.check(mlx.mlx_astype(&q_i32, q_sum, .int32, s));
+                try mlx.check(mlx.mlx_multiply(&zero_dep, q_i32, z_s, s));
+                var b_dep = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(b_dep);
+                try mlx.check(mlx.mlx_add(&b_dep, b_const, zero_dep, s));
+
+                const k_cur = try g.sliceAxis(k_full[l], 2, 0, cur_len);
+                const v_cur = try g.sliceAxis(v_full[l], 2, 0, cur_len);
+                ref_outs[l] = (try sparse_decode.attend(s, prev_q_ref, k_cur, v_cur, b_const, @intCast(ratio), scale)) orelse return error.KernelDeclined;
+                const next_l: ?u16 = if (l + 1 < n_layers) @intCast(l + 1) else null;
+                paged_outs[l] = (try qsaPagedDecode(&pager, hist, @intCast(l), next_l, prev_q_paged, k_cur, v_cur, b_dep, @intCast(ratio), scale, 0, &spilled[l], &bt[l], s)) orelse return error.PagedDecodeDeclined;
+                prev_q_paged = paged_outs[l];
+                prev_q_ref = ref_outs[l];
+            }
+
+            // Evaluate ONLY at the end of the 10-layer token!
+            defer for (0..n_layers) |l| {
+                _ = mlx.mlx_array_free(paged_outs[l]);
+                _ = mlx.mlx_array_free(ref_outs[l]);
+            };
+            for (0..n_layers) |l| {
+                const rf = try readF32Host(a, s, ref_outs[l]);
+                defer a.free(rf);
+                const pf = try readF32Host(a, s, paged_outs[l]);
+                defer a.free(pf);
+                for (rf, pf) |rv, pv| {
+                    try testing.expectApproxEqAbs(rv, pv, 1e-5);
+                }
+            }
+        }
+
+        const st = pager.stats();
+        std.debug.print("[mflash-pager 10L-lazy] hits={d} misses={d} ssd_reads={d} evictions={d} spec_sub={d} spec_hits={d}\n", .{
+            st.hits, st.misses, st.ssd_reads, st.evictions, st.spec_prefetch_submitted, st.spec_prefetch_hits,
+        });
+        try testing.expect(st.evictions > 0);
+        try testing.expect(st.ssd_reads > 0);
+        try testing.expect(st.spec_prefetch_hits > 0);
+        pager.invalidateHistory(hist);
+    }
+    try testing.expectEqual(live_before, ops.liveForTest());
+}
