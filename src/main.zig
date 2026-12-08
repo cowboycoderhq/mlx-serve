@@ -441,6 +441,10 @@ fn printUsage(io: std.Io) void {
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
         \\                        disables.
+        \\  --msa2-budget <tokens>
+        \\                      Enable universal MSA2 block-sparse attention across all
+        \\                        GQA/MQA models once KV length exceeds <tokens> (default:
+        \\                        0/off; e.g. 2048 or 4096).
         \\  --recall             Draft from a persistent record of the token ids
         \\                        the server has read and written, so repeated
         \\                        text (a re-sent prompt, a regenerated reply,
@@ -1254,6 +1258,19 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--msa2-budget") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "off") or std.mem.eql(u8, args[i], "0")) {
+                env.set(.MLX_SERVE_MSA2_BUDGET, "0");
+            } else {
+                const parsed = std.fmt.parseInt(u32, args[i], 10) catch {
+                    log.err("--msa2-budget: expected positive integer token budget or '0'/'off'; got '{s}'\n", .{args[i]});
+                    std.process.exit(1);
+                };
+                var num_buf: [16]u8 = undefined;
+                const z = std.fmt.bufPrintSentinel(&num_buf, "{d}", .{parsed}, 0) catch unreachable;
+                env.set(.MLX_SERVE_MSA2_BUDGET, z.ptr);
+            }
         } else if (std.mem.eql(u8, args[i], "--recall")) {
             engine_flags.recall = true;
         } else if (std.mem.eql(u8, args[i], "--recall-shared")) {
