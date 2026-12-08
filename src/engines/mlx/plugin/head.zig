@@ -15,6 +15,115 @@ const Transformer = @import("../transformer.zig").Transformer;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const PluginRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef.PluginRef;
 const Bound = @import("driver.zig").Bound;
+const ablation_req = @import("../../../sdk/request/ablation.zig");
+
+const HeadAblation = struct {
+    abl: abi.Ablation = .{},
+    strengths: [mtp_mod.MAX_LANES]f32 = undefined,
+    keys: [mtp_mod.MAX_LANES]u64 = undefined,
+    margins: [mtp_mod.MAX_LANES]f32 = undefined,
+    sharps: [mtp_mod.MAX_LANES]f32 = undefined,
+
+    fn init(self: *HeadAblation, abls: []const ?ablation_req.Request) !?*const abi.Ablation {
+        const first = for (abls) |opt| {
+            if (opt) |a| if (a.strength > 0 and a.target_layer < 0) break a;
+        } else return null;
+        const n = abls.len;
+        const hidden = first.direction.len;
+        if (n == 0 or n > mtp_mod.MAX_LANES or hidden == 0) return null;
+        var any_gate = false;
+        var any_inject = false;
+        for (abls) |opt| if (opt) |a| {
+            if (a.strength > 0 and a.target_layer < 0) {
+                if (a.gate != null) any_gate = true;
+                if (a.inject != null) any_inject = true;
+            }
+        };
+        const rows = try std.heap.c_allocator.alloc(f32, n * hidden);
+        defer std.heap.c_allocator.free(rows);
+        const gate_rows = if (any_gate) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
+        defer if (gate_rows) |gr| std.heap.c_allocator.free(gr);
+        const inj_rows = if (any_inject) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
+        defer if (inj_rows) |ir| std.heap.c_allocator.free(ir);
+        for (abls, 0..) |opt, i| {
+            const dst = rows[i * hidden ..][0..hidden];
+            if (opt) |a| {
+                if (a.strength > 0 and a.target_layer < 0 and a.direction.len == hidden) {
+                    @memcpy(dst, a.direction);
+                    self.strengths[i] = a.strength;
+                    self.keys[i] = a.key;
+                    if (gate_rows) |gr| {
+                        const gdst = gr[i * hidden ..][0..hidden];
+                        if (a.gate) |gv| {
+                            if (gv.len == hidden) {
+                                @memcpy(gdst, gv);
+                                self.margins[i] = a.margin;
+                                self.sharps[i] = a.sharp;
+                            } else {
+                                @memset(gdst, 0);
+                                self.margins[i] = -100.0;
+                                self.sharps[i] = 16.0;
+                            }
+                        } else {
+                            @memset(gdst, 0);
+                            self.margins[i] = -100.0;
+                            self.sharps[i] = 16.0;
+                        }
+                    }
+                    if (inj_rows) |ir| {
+                        const idst = ir[i * hidden ..][0..hidden];
+                        if (a.inject) |iv| {
+                            if (iv.len == hidden) @memcpy(idst, iv) else @memset(idst, 0);
+                        } else @memset(idst, 0);
+                    }
+                    continue;
+                }
+            }
+            @memset(dst, 0);
+            self.strengths[i] = 0;
+            self.keys[i] = 0;
+            self.margins[i] = 0;
+            self.sharps[i] = 16.0;
+            if (gate_rows) |gr| @memset(gr[i * hidden ..][0..hidden], 0);
+            if (inj_rows) |ir| @memset(ir[i * hidden ..][0..hidden], 0);
+        }
+        const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+        if (dirs.ctx == null) return error.OutOfMemory;
+        errdefer _ = mlx.mlx_array_free(dirs);
+        var gates_arr: abi.Array = .{};
+        if (gate_rows) |gr| {
+            const ga = mlx.mlx_array_new_data(gr.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+            if (ga.ctx == null) return error.OutOfMemory;
+            gates_arr = .{ .ctx = ga.ctx };
+        }
+        errdefer if (gates_arr.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = gates_arr.ctx });
+        };
+        var inj_arr: abi.Array = .{};
+        if (inj_rows) |ir| {
+            const ia = mlx.mlx_array_new_data(ir.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+            if (ia.ctx == null) return error.OutOfMemory;
+            inj_arr = .{ .ctx = ia.ctx };
+        }
+        self.abl = .{
+            .directions = .{ .ctx = dirs.ctx },
+            .strengths = .of(self.strengths[0..n]),
+            .keys = .of(self.keys[0..n]),
+            .gates = gates_arr,
+            .injects = inj_arr,
+            .margins = if (any_gate) .of(self.margins[0..n]) else .{},
+            .sharps = if (any_gate) .of(self.sharps[0..n]) else .{},
+            .target_layer = -1,
+        };
+        return &self.abl;
+    }
+
+    fn deinit(self: *HeadAblation) void {
+        if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
+        if (self.abl.gates.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.gates.ctx });
+        if (self.abl.injects.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.injects.ctx });
+    }
+};
 
 const MtpModel = mtp_mod.MtpModel;
 const Array = mlx.mlx_array;
@@ -71,7 +180,7 @@ pub const Head = struct {
 
     /// One head forward: `logits = .last_row` lets leading rows append K/V only (the engine projects the last
     /// row), `.none` with `want_hidden` runs every row, `.none` without it appends history only.
-    fn run(self: *Head, ref: *PluginRef, head: u32, id_arr: Array, hidden: Array, place: Place, logits: abi.Logits, want_hidden: bool) !Array {
+    fn run(self: *Head, ref: *PluginRef, head: u32, id_arr: Array, hidden: Array, place: Place, logits: abi.Logits, want_hidden: bool, ablation: ?*const abi.Ablation) !Array {
         const rows: c_int = mlx.getShape(id_arr)[0];
         var ids = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ids);
@@ -92,6 +201,7 @@ pub const Head = struct {
             .cache_ops = &cache_ops.ops,
             .hidden_in = .{ .ctx = hidden.ctx },
             .head = head,
+            .ablation = ablation,
         };
         var out: abi.ForwardOut = .{};
         const v = self.hooks.forward(self.bound.model, &f, &out);
@@ -127,6 +237,10 @@ pub const Head = struct {
     /// past the end. With several heads every step reads the trunk's hidden, handed on unchanged, and the head's
     /// output is the vector the trunk head reads (`rerank_x` under `.mixed`).
     pub fn forward(self: *Head, target: *Transformer, ref: *PluginRef, id_arr: Array, hidden: Array, rope_offset: c_int, want: mtp_mod.StepWant, mrope_ctx: ?mtp_mod.MropeContext, opens: bool) !mtp_mod.StepOut {
+        return self.forwardWithAblation(target, ref, id_arr, hidden, rope_offset, want, mrope_ctx, opens, null);
+    }
+
+    pub fn forwardWithAblation(self: *Head, target: *Transformer, ref: *PluginRef, id_arr: Array, hidden: Array, rope_offset: c_int, want: mtp_mod.StepWant, mrope_ctx: ?mtp_mod.MropeContext, opens: bool, ablation: ?ablation_req.Request) !mtp_mod.StepOut {
         if (mrope_ctx != null and self.heads > 1) return error.PluginForwardUnsupported;
         const rows: c_int = mlx.getShape(id_arr)[0];
         if (mrope_ctx != null and want == .logits and rows > 1) {
@@ -139,7 +253,7 @@ pub const Head = struct {
             try self.appendRows(target, ref, ids_head, hid_head, rope_offset, mrope_ctx);
             const ids_last = try g.slice(id_arr, &.{rows - 1}, &.{rows});
             const hid_last = try g.slice(hidden, &.{ 0, rows - 1, 0 }, &.{ 1, rows, hs[2] });
-            return self.forward(target, ref, ids_last, hid_last, rope_offset + rows - 1, want, mrope_ctx, opens);
+            return self.forwardWithAblation(target, ref, ids_last, hid_last, rope_offset + rows - 1, want, mrope_ctx, opens, ablation);
         }
         const head = if (opens) 0 else @min(ref.next_head, self.heads - 1);
         // Several heads: a step that wants nothing appends history (no `want_hidden`), as MiMo's legacy arm does.
@@ -147,7 +261,10 @@ pub const Head = struct {
         if (want_hidden) ref.next_head = head + 1;
         const place = try self.placeAt(target, rope_offset, rows, mrope_ctx);
         defer place.deinit();
-        const out = try self.run(ref, head, id_arr, hidden, place, if (want == .logits) .last_row else .none, want_hidden);
+        var abl_buf: HeadAblation = .{};
+        defer abl_buf.deinit();
+        const abi_abl = try abl_buf.init(&.{ablation});
+        const out = try self.run(ref, head, id_arr, hidden, place, if (want == .logits) .last_row else .none, want_hidden, abi_abl);
         if (out.ctx == null and want_hidden) return error.PluginForwardFailed;
         if (self.heads <= 1) {
             if (want != .logits) return .{ .logits = .{ .ctx = null }, .hidden_next = out };
@@ -190,11 +307,11 @@ pub const Head = struct {
         ref.next_head = 0;
         const place = try self.placeAt(target, rope_offset, mlx.getShape(id_arr)[0], mrope_ctx);
         defer place.deinit();
-        const out = try self.run(ref, 0, id_arr, hidden, place, .none, false);
+        const out = try self.run(ref, 0, id_arr, hidden, place, .none, false, null);
         if (out.ctx != null) _ = mlx.mlx_array_free(out);
     }
 
-    pub const Lane = struct { ref: *PluginRef, id: Array, hidden: Array, rope_offset: c_int };
+    pub const Lane = struct { ref: *PluginRef, id: Array, hidden: Array, rope_offset: c_int, ablation: ?ablation_req.Request = null };
 
     /// One draft step for every lane as the rows of one head forward; the normed rows `[1, n, H]`.
     pub fn forwardLanes(self: *Head, lanes_in: []const Lane) !Array {
@@ -232,6 +349,11 @@ pub const Head = struct {
         const hv = mlx.mlx_vector_array_new_data(&parts, n);
         defer _ = mlx.mlx_vector_array_free(hv);
         try mlx.check(mlx.mlx_concatenate_axis(&hidden, hv, 1, self.s));
+        var lane_abls: [mtp_mod.MAX_LANES]?ablation_req.Request = undefined;
+        for (lanes_in, 0..) |l, k| lane_abls[k] = l.ablation;
+        var abl_buf: HeadAblation = .{};
+        defer abl_buf.deinit();
+        const abi_abl = try abl_buf.init(lane_abls[0..n]);
         const f: abi.Forward = .{
             .mode = .batched_rows,
             .logits = .none,
@@ -243,6 +365,7 @@ pub const Head = struct {
             .caches = .of(handles[0..n]),
             .cache_ops = &cache_ops.ops,
             .hidden_in = .{ .ctx = hidden.ctx },
+            .ablation = abi_abl,
         };
         var out: abi.ForwardOut = .{};
         const v = forward_lanes(self.bound.model, &f, &out);

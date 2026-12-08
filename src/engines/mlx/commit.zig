@@ -171,8 +171,6 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         publishHotCacheResidency(sch);
         return;
     };
-    // The KV cache keys no variant: a slot that ran one leaves nothing there.
-    if (slot.cache_variant != 0) return;
     const gen_ptr = if (slot.legacy_gen) |*g| g else {
         // A Generator-less slot whose cache is non-empty is a prefill the
         // client disconnected from mid-chunk-loop: initWithOptions threw
@@ -286,14 +284,14 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             .tail_hidden = if (mtp_tail.ctx != null) mtp_tail else null,
         };
     };
-    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail()) catch |err| {
+    const finish_st = hc.commitWithMediaStateVariant(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail(), slot.cache_variant) catch |err| {
         // Ownership of the checkpoints transferred to the cache regardless of
         // the outcome — its error paths free them (#330 adjacent: freeing
         // here too was a double free, with a different allocator).
         log.warn("[hot-cache] commit failed: {s}\n", .{@errorName(err)});
         return;
     };
-    hc.tagSession(total_tokens, slot.session);
+    hc.tagSessionVariant(total_tokens, slot.session, slot.cache_variant);
     publishHotCacheResidency(sch);
     // The decline paths already log their reason inside the cache; a silent
     // `_ =` here is fine — this caller has no commit-shaped log to lie about.
@@ -347,7 +345,7 @@ fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache)
     // its error paths free them (#330 adjacent) — so detach from the slot
     // BEFORE the call or Slot.deinit frees them a second time.
     slot.cancelled_prefill = .{};
-    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, cps, null, null, len, null) catch |err| {
+    const st = hc.commitWithMediaStateVariant(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, cps, null, null, len, null, slot.cache_variant) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{@errorName(err)});
         return;
     };

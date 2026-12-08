@@ -38,6 +38,7 @@ const plugin_driver = @import("../../plugin/driver.zig");
 // MTP head — both sidecars shrink the SAME trunk lm_head for drafts only, and
 // one requantizer with one chunking discipline is the point.
 const mtp_mod = @import("../../../../sdk/spec/mtp/mtp.zig");
+const ablation_req = @import("../../../../sdk/request/ablation.zig");
 const device = @import("../../../../mlx/device.zig").device;
 const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
@@ -2857,6 +2858,16 @@ pub fn forwardBlock(
     noise_embeds: mlx.mlx_array,
     anchor_pos: usize,
 ) !mlx.mlx_array {
+    return forwardBlockWithAblation(model, ctx, noise_embeds, anchor_pos, null);
+}
+
+pub fn forwardBlockWithAblation(
+    model: *const DflashModel,
+    ctx: *DflashCtx,
+    noise_embeds: mlx.mlx_array,
+    anchor_pos: usize,
+    ablation: ?ablation_req.Request,
+) !mlx.mlx_array {
     const s = model.s;
     const cfg = &model.config;
     const q_len_c = mlx.getShape(noise_embeds)[1];
@@ -3044,6 +3055,12 @@ pub fn forwardBlock(
     // Evict the block K/V — the context cache must be exactly as it was.
     try ctx.cache.truncate(ctx_len, s);
 
+    if (ablation) |ab| {
+        if (try mtp_mod.applyResidualAblation(x, ab, s)) |abl| {
+            _ = mlx.mlx_array_free(x);
+            x = abl;
+        }
+    }
     const out = try rmsNormFn(x, model.final_norm, cfg.rms_norm_eps, s);
     _ = mlx.mlx_array_free(x);
     return out;

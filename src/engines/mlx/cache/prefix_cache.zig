@@ -428,6 +428,9 @@ const Entry = struct {
     /// Workload the request belonged to (`server.requestCacheKey`, 0 = anonymous).
     /// Eviction is fair across keys: the key holding the most entries pays first.
     cache_key: u64 = 0,
+    /// Request state variant (`Slot.cache_variant`: directional ablation key or adapter id; 0 = stock).
+    /// Non-zero variants stay in RAM, match only their own variant, and never spill to or read from disk.
+    cache_variant: u64 = 0,
     /// `boundary.id` of a module entry's prefix key and tokens: how a session's tip names it.
     boundary: u64 = 0,
     /// A text entry's X-Session-Key (`tagSession`), 0 when untagged: a session export sends its newest (`kvSessionMatch`).
@@ -1442,7 +1445,21 @@ pub const HotPrefixCache = struct {
         require_ssm_checkpoint: bool,
         probe: ?*MatchProbe,
     ) ?struct { idx: usize, shared: usize } {
-        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, require_ssm_checkpoint, probe, null) orelse return null;
+        const m = self.findBestRestorableMatchForVariant(prompt_ids, has_tools, media, quant_config, require_ssm_checkpoint, probe, 0) orelse return null;
+        return .{ .idx = m.idx, .shared = m.shared };
+    }
+
+    fn findBestRestorableMatchForVariant(
+        self: *const HotPrefixCache,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        quant_config: kv_quant.KVQuantConfig,
+        require_ssm_checkpoint: bool,
+        probe: ?*MatchProbe,
+        cache_variant: u64,
+    ) ?struct { idx: usize, shared: usize } {
+        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, require_ssm_checkpoint, probe, null, cache_variant) orelse return null;
         return .{ .idx = m.idx, .shared = m.shared };
     }
 
@@ -1455,6 +1472,7 @@ pub const HotPrefixCache = struct {
         require_ssm_checkpoint: bool,
         probe: ?*MatchProbe,
         module_request: ?ModuleRequest,
+        cache_variant: u64,
     ) ?struct { idx: usize, shared: usize, cut: usize = 0 } {
         var best_idx: ?usize = null;
         var best_shared: usize = 0;
@@ -1502,6 +1520,7 @@ pub const HotPrefixCache = struct {
                 continue;
             }
             if (module_request != null) continue;
+            if (e.cache_variant != cache_variant) continue;
             const tail: ?*const KVCacheSnapshot = if (e.ring_tail) |*t| t else null;
             const effective = if (require_ssm_checkpoint) blk: {
                 const cps = e.ssm_checkpoints orelse continue;
@@ -1553,7 +1572,7 @@ pub const HotPrefixCache = struct {
         const binding = request.binding;
         const media_rows = request.media_rows;
         var best: ?ModuleMatch = null;
-        if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
+        if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request, 0)) |m| {
             const e = &self.entries.items[m.idx];
             best = .{ .entry_id = e.id, .n = m.shared, .prefix_key = e.module.?.prefix_key, .cut = m.cut };
         }
@@ -2011,7 +2030,11 @@ pub const HotPrefixCache = struct {
     /// pre-filter only: the SSD tier, a lien, a QSA gap or a checkout taken since can still change
     /// what the real lookup restores.
     pub fn peekMatchedTokens(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, require_ssm_checkpoint: bool) usize {
-        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, require_ssm_checkpoint, null) orelse return 0;
+        return self.peekMatchedTokensForVariant(prompt_ids, has_tools, quant_config, require_ssm_checkpoint, 0);
+    }
+
+    pub fn peekMatchedTokensForVariant(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, require_ssm_checkpoint: bool, cache_variant: u64) usize {
+        const m = self.findBestRestorableMatchForVariant(prompt_ids, has_tools, &.{}, quant_config, require_ssm_checkpoint, null, cache_variant) orelse return 0;
         if (!require_ssm_checkpoint) return m.shared;
         const cps = self.entries.items[m.idx].ssm_checkpoints orelse return 0;
         const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse return 0;
@@ -2045,7 +2068,7 @@ pub const HotPrefixCache = struct {
     pub fn kvSessionMatch(self: *const HotPrefixCache, session: u64, quant_config: kv_quant.KVQuantConfig, hybrid: bool) ?KvExportMatch {
         var newest: ?*const Entry = null;
         for (self.entries.items) |*e| {
-            if (e.session == session and (newest == null or e.id > newest.?.id)) newest = e;
+            if (e.cache_variant == 0 and e.session == session and (newest == null or e.id > newest.?.id)) newest = e;
         }
         const e = newest orelse return null;
         return self.kvExportMatch(e.tokens, e.has_tools, quant_config, hybrid, 2);
@@ -2053,9 +2076,13 @@ pub const HotPrefixCache = struct {
 
     /// Tags the text entry holding exactly `tokens` with `session`, after its commit.
     pub fn tagSession(self: *HotPrefixCache, tokens: []const u32, session: u64) void {
+        self.tagSessionVariant(tokens, session, 0);
+    }
+
+    pub fn tagSessionVariant(self: *HotPrefixCache, tokens: []const u32, session: u64, cache_variant: u64) void {
         if (session == 0) return;
         for (self.entries.items) |*e| {
-            if (e.module == null and std.mem.eql(u32, e.tokens, tokens)) e.session = session;
+            if (e.module == null and e.cache_variant == cache_variant and std.mem.eql(u32, e.tokens, tokens)) e.session = session;
         }
     }
 
@@ -2077,10 +2104,14 @@ pub const HotPrefixCache = struct {
 
     /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it.
     pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
+        return self.respellPromptForVariant(allocator, prompt_ids, media, has_tools, quant_config, spelling, 0);
+    }
+
+    pub fn respellPromptForVariant(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype, cache_variant: u64) !?Respelled {
         var best: ?*const Entry = null;
         var best_shared: usize = 0;
         for (self.entries.items) |*e| {
-            if (e.checked_out_by != null or e.module != null or e.has_tools != has_tools) continue;
+            if (e.checked_out_by != null or e.module != null or e.has_tools != has_tools or e.cache_variant != cache_variant) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
             const shared = std.mem.indexOfDiff(u32, e.tokens, prompt_ids) orelse return null;
             if (mediaSharedBound(e.media, media) < shared) continue;
@@ -2171,6 +2202,37 @@ pub const HotPrefixCache = struct {
         slot_id: ?usize,
         skip: bool,
     ) !LookupResult {
+        return self.lookupAndRestoreWithVariant(
+            target_cache,
+            target_moe_seq_offset,
+            target_ssm_entries,
+            s,
+            prompt_ids,
+            has_tools,
+            media,
+            dflash_target,
+            mtp_target,
+            slot_id,
+            skip,
+            0,
+        );
+    }
+
+    pub fn lookupAndRestoreWithVariant(
+        self: *HotPrefixCache,
+        target_cache: *KVCache,
+        target_moe_seq_offset: *usize,
+        target_ssm_entries: ?[]SSMCacheEntry,
+        s: mlx.mlx_stream,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        dflash_target: ?DflashTarget,
+        mtp_target: ?DflashTarget,
+        slot_id: ?usize,
+        skip: bool,
+        cache_variant: u64,
+    ) !LookupResult {
         self.last_restored_used = null;
         self.last_restored_disk_id = null;
         if (skip) {
@@ -2180,20 +2242,22 @@ pub const HotPrefixCache = struct {
             return .{ .matched = 0, .full_match = false };
         }
         var probe: MatchProbe = .{};
-        const match = self.findBestRestorableMatch(
+        const match = self.findBestRestorableMatchForVariant(
             prompt_ids,
             has_tools,
             media,
             target_cache.config,
             target_ssm_entries != null,
             &probe,
+            cache_variant,
         );
 
         // ── SSD tier: consult when it can beat the RAM match meaningfully
         // (fresh boot, post-eviction). Phase 3 handles hybrid targets too —
         // the tier persists per-position SSM checkpoints beside the KV chunks
-        // and restores both.
-        if (self.disk) |*d| disk: {
+        // and restores both. Variant entries (ablation / adapter) stay in RAM
+        // so the stock disk tier never aliases them.
+        if (cache_variant == 0) if (self.disk) |*d| disk: {
             // v9: the tier's records are (tokens, spans). The clamp moved
             // per-entry — `bestMatch` bounds each candidate at
             // `mediaSharedBound(entry.media, media)`: a request whose spans
@@ -2304,7 +2368,7 @@ pub const HotPrefixCache = struct {
                 .mtp_base = disk_mtp,
                 .slot_owned = true,
             };
-        }
+        };
 
         if (match == null) {
             try target_cache.truncate(0, s);
@@ -3077,6 +3141,23 @@ pub const HotPrefixCache = struct {
         prompt_len: usize,
         ring_tail: ?KVCacheSnapshot,
     ) !CommitStatus {
+        return self.commitWithMediaStateVariant(source_cache, tokens, has_tools, media, cache_key, ssm_cps, dflash, mtp, prompt_len, ring_tail, 0);
+    }
+
+    pub fn commitWithMediaStateVariant(
+        self: *HotPrefixCache,
+        source_cache: *const KVCache,
+        tokens: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        cache_key: u64,
+        ssm_cps: ?[]SSMCheckpoint,
+        dflash: ?DflashCommit,
+        mtp: ?DflashCommit,
+        prompt_len: usize,
+        ring_tail: ?KVCacheSnapshot,
+        cache_variant: u64,
+    ) !CommitStatus {
         const quant_config = source_cache.config;
         var new_tail = ring_tail;
         defer if (new_tail) |*t| t.deinit();
@@ -3091,9 +3172,10 @@ pub const HotPrefixCache = struct {
         const disk_tokens = tokens;
         const disk_media = spansBelow(eff_media, disk_tokens.len);
         const disk_spec = eff_media.len == 0;
+        const disk_eligible = cache_variant == 0 and self.disk != null;
 
         // Record what the live cache holds now, before any byte-budget trim.
-        if (self.ssd_first and self.disk != null and disk_tokens.len > 0) {
+        if (disk_eligible and self.ssd_first and disk_tokens.len > 0) {
             self.capturePendingDisk(source_cache, disk_tokens, has_tools, disk_media, ssm_cps, if (disk_spec) dflash else null, if (disk_spec) mtp else null);
         }
         // The record shares the live KV; on an error return nothing consumes it and the slot's
@@ -3118,6 +3200,7 @@ pub const HotPrefixCache = struct {
         var replace_idx: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.module != null) continue;
+            if (e.cache_variant != cache_variant) continue;
             if (e.has_tools != has_tools) continue;
             if (mediaSharedBound(e.media, eff_media) < e.tokens.len) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
@@ -3302,7 +3385,7 @@ pub const HotPrefixCache = struct {
             if (!trimmed_ok) {
                 // RAM decline is not a value verdict: offer the candidate to
                 // the SSD tier before discarding it.
-                self.spillDeclinedToDisk(&new_snap, disk_tokens, has_tools, disk_media, eff_cps, if (disk_spec) specCommits(&new_dflash, &new_mtp) else .{});
+                if (disk_eligible) self.spillDeclinedToDisk(&new_snap, disk_tokens, has_tools, disk_media, eff_cps, if (disk_spec) specCommits(&new_dflash, &new_mtp) else .{});
                 var discarded_snap = new_snap;
                 discarded_snap.deinit();
                 if (new_dflash) |*d| d.deinit();
@@ -3357,7 +3440,7 @@ pub const HotPrefixCache = struct {
         // resident, so this costs GPU memory only in the accounting, and only
         // until the donor is evicted.
         if (replace_idx == null) inherit: {
-            const donor = self.bestCheckpointDonor(eff_tokens, has_tools, eff_media, quant_config) orelse
+            const donor = self.bestCheckpointDonor(eff_tokens, has_tools, eff_media, quant_config, cache_variant) orelse
                 break :inherit;
             const budget: ?u64 = if (self.max_kv_bytes == 0)
                 null
@@ -3480,6 +3563,7 @@ pub const HotPrefixCache = struct {
             e.has_tools = has_tools;
             e.media = media_owned;
             e.cache_key = cache_key;
+            e.cache_variant = cache_variant;
             e.quant_config = quant_config;
             e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes;
             e.ssm_checkpoints = merged_cps;
@@ -3493,7 +3577,7 @@ pub const HotPrefixCache = struct {
             e.checkout_donated = false;
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
-            e.disk_dirty = self.disk != null;
+            e.disk_dirty = disk_eligible;
             self.current_kv_bytes += e.kv_bytes;
             // Inherited SSM checkpoints can make a replacement larger than
             // `new_bytes`, so enforce the cap again on the final entry — but
@@ -3515,7 +3599,7 @@ pub const HotPrefixCache = struct {
                     if (!self.evictOneLruProgress("byte budget", null)) break;
                 }
             }
-            if (self.disk != null) self.disk_dirty = true;
+            if (disk_eligible) self.disk_dirty = true;
             self.logResident();
             return .{ .ok = eff_tokens.len };
         }
@@ -3543,6 +3627,7 @@ pub const HotPrefixCache = struct {
             .has_tools = has_tools,
             .media = media_owned,
             .cache_key = cache_key,
+            .cache_variant = cache_variant,
             .snapshot = new_snap,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
@@ -3556,7 +3641,7 @@ pub const HotPrefixCache = struct {
             .dflash_bytes = new_dflash_bytes,
             .mtp = new_mtp,
             .mtp_bytes = new_mtp_bytes,
-            .disk_dirty = self.disk != null,
+            .disk_dirty = disk_eligible,
         }) catch |err| {
             self.allocator.free(tokens_owned);
             self.allocator.free(media_owned);
@@ -3574,7 +3659,7 @@ pub const HotPrefixCache = struct {
         self.current_kv_bytes += new_bytes;
         // The trim prices a prefix against the checkpoints that survive a shed, so the shed runs here too.
         if (self.max_kv_bytes > 0) self.shedCheckpointsToFit();
-        if (self.disk != null) self.disk_dirty = true;
+        if (disk_eligible) self.disk_dirty = true;
         self.logResident();
         return .{ .ok = eff_tokens.len };
     }
@@ -4339,11 +4424,13 @@ pub const HotPrefixCache = struct {
         has_tools: bool,
         media: []const MediaSpan,
         quant_config: kv_quant.KVQuantConfig,
+        cache_variant: u64,
     ) ?struct { idx: usize, shared: usize } {
         var best_idx: ?usize = null;
         var best_shared: usize = 0;
         var best_pos: usize = 0;
         for (self.entries.items, 0..) |*e, i| {
+            if (e.cache_variant != cache_variant) continue;
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
             const cps = e.ssm_checkpoints orelse continue;
@@ -15210,4 +15297,120 @@ test "unload stops after a shutdown deadline arrives mid-flush" {
     try testing.expectEqual(@as(u64, 1), hc.module_export_losses_total);
     try testing.expect(!hc.disk_dirty);
     hc.disk.?.writer.?.setPaused(false);
+}
+
+test "HotPrefixCache: variant-keyed entries resume KV + DFlash + MTP on matching variant and stay isolated from stock/other variants" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const variant_a: u64 = 0xAAA1_0001;
+    const variant_b: u64 = 0xBBB2_0002;
+    const prompt = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+    const followup = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 0);
+    defer hc.deinit();
+
+    // Commit variant A with KV + DFlash + MTP snapshots.
+    var src_kv = try KVCache.init(testing.allocator, 2);
+    defer src_kv.deinit();
+    try testFillCache(&src_kv, s, 2, prompt.len);
+    var src_dfl = try KVCache.init(testing.allocator, 1);
+    defer src_dfl.deinit();
+    try testFillCache(&src_dfl, s, 1, prompt.len);
+    var src_mtp = try KVCache.init(testing.allocator, 1);
+    defer src_mtp.deinit();
+    try testFillCache(&src_mtp, s, 1, prompt.len);
+
+    const st_a = try hc.commitWithMediaStateVariant(
+        &src_kv,
+        &prompt,
+        false,
+        &.{},
+        0,
+        null,
+        .{ .cache = &src_dfl, .base_pos = 0 },
+        .{ .cache = &src_mtp, .base_pos = 0 },
+        prompt.len,
+        null,
+        variant_a,
+    );
+    try testing.expectEqual(CommitStatus{ .ok = prompt.len }, st_a);
+
+    // Stock (variant 0) and variant B must NOT see variant A (neither peek nor lookup).
+    try testing.expectEqual(@as(usize, 0), hc.peekMatchedTokensForVariant(&followup, false, src_kv.config, false, 0));
+    try testing.expectEqual(@as(usize, 0), hc.peekMatchedTokensForVariant(&followup, false, src_kv.config, false, variant_b));
+    try testing.expectEqual(@as(usize, prompt.len), hc.peekMatchedTokensForVariant(&followup, false, src_kv.config, false, variant_a));
+
+    var dst_kv = try KVCache.init(testing.allocator, 2);
+    defer dst_kv.deinit();
+    var dst_dfl = try KVCache.init(testing.allocator, 1);
+    defer dst_dfl.deinit();
+    var dst_mtp = try KVCache.init(testing.allocator, 1);
+    defer dst_mtp.deinit();
+    var moe_off: usize = 0;
+    var dfl_base: usize = 999;
+    var mtp_base: usize = 999;
+
+    const miss_stock = try hc.lookupAndRestoreWithVariant(
+        &dst_kv,
+        &moe_off,
+        null,
+        s,
+        &followup,
+        false,
+        &.{},
+        .{ .cache = &dst_dfl, .base_pos = &dfl_base },
+        .{ .cache = &dst_mtp, .base_pos = &mtp_base },
+        null,
+        false,
+        0,
+    );
+    try testing.expectEqual(@as(usize, 0), miss_stock.matched);
+    try testing.expectEqual(@as(?usize, null), miss_stock.dflash_base);
+    try testing.expectEqual(@as(?usize, null), miss_stock.mtp_base);
+
+    const miss_b = try hc.lookupAndRestoreWithVariant(
+        &dst_kv,
+        &moe_off,
+        null,
+        s,
+        &followup,
+        false,
+        &.{},
+        .{ .cache = &dst_dfl, .base_pos = &dfl_base },
+        .{ .cache = &dst_mtp, .base_pos = &mtp_base },
+        null,
+        false,
+        variant_b,
+    );
+    try testing.expectEqual(@as(usize, 0), miss_b.matched);
+
+    // Matching variant A restores full trunk KV + DFlash + MTP snapshots!
+    const hit_a = try hc.lookupAndRestoreWithVariant(
+        &dst_kv,
+        &moe_off,
+        null,
+        s,
+        &followup,
+        false,
+        &.{},
+        .{ .cache = &dst_dfl, .base_pos = &dfl_base },
+        .{ .cache = &dst_mtp, .base_pos = &mtp_base },
+        null,
+        false,
+        variant_a,
+    );
+    try testing.expectEqual(@as(usize, prompt.len), hit_a.matched);
+    try testing.expectEqual(@as(?usize, 0), hit_a.dflash_base);
+    try testing.expectEqual(@as(?usize, 0), hit_a.mtp_base);
+    try testing.expectEqual(@as(usize, prompt.len), dst_kv.step);
+    try testing.expectEqual(@as(usize, prompt.len), dst_dfl.step);
+    try testing.expectEqual(@as(usize, prompt.len), dst_mtp.step);
+
+    // Stock commit with the SAME prompt coexists alongside variant A without replacing it.
+    const st_stock = try hc.commitWithMediaStateVariant(&src_kv, &prompt, false, &.{}, 0, null, null, null, prompt.len, null, 0);
+    try testing.expectEqual(CommitStatus{ .ok = prompt.len }, st_stock);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expectEqual(@as(usize, prompt.len), hc.peekMatchedTokensForVariant(&followup, false, src_kv.config, false, 0));
+    try testing.expectEqual(@as(usize, prompt.len), hc.peekMatchedTokensForVariant(&followup, false, src_kv.config, false, variant_a));
 }

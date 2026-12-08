@@ -46,6 +46,8 @@ const weights_mod = @import("../../blocks/moe/weights.zig");
 const params_mod = @import("../../quant/params.zig");
 const log = @import("../../util/log.zig");
 const io_util_mod = @import("../../util/io_util.zig");
+const abi = @import("../../../abi/plugin.zig");
+const ablation_req = @import("../../request/ablation.zig");
 const ane_mod = @import("../../ane/offload.zig");
 const fp8_rows = @import("../../quant/fp8_rows.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
@@ -2554,7 +2556,7 @@ fn frontChain(self: *const MtpModel, target: anytype, id_arr: mlx.mlx_array, hid
 /// post_attn_norm, MLP, residual, final_norm. Offset-free — the body the
 /// compiled back closure traces AND the uncompiled fallback. Returns the
 /// post-final-norm hidden (owned).
-fn backChain(self: *const MtpModel, target: anytype, attn_out: mlx.mlx_array, gate: mlx.mlx_array, x: mlx.mlx_array, seq_len: c_int) !mlx.mlx_array {
+fn backChain(self: *const MtpModel, target: anytype, attn_out: mlx.mlx_array, gate: mlx.mlx_array, x: mlx.mlx_array, seq_len: c_int, ablation: ?ablation_req.Request, lane_abls: ?[]const ?ablation_req.Request) !mlx.mlx_array {
     const s = self.s;
     const cfg = &target.config;
     const h_count: c_int = @intCast(cfg.num_attention_heads);
@@ -2624,8 +2626,299 @@ fn backChain(self: *const MtpModel, target: anytype, attn_out: mlx.mlx_array, ga
     var x_out = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x_out);
     try mlx.check(mlx.mlx_add(&x_out, h1, mlp_out, s));
+    if (lane_abls) |abls| {
+        if (try applyResidualAblationLanes(x_out, abls, s)) |abl| {
+            _ = mlx.mlx_array_free(x_out);
+            x_out = abl;
+        }
+    } else if (ablation) |ab| {
+        if (try applyResidualAblation(x_out, ab, s)) |abl| {
+            _ = mlx.mlx_array_free(x_out);
+            x_out = abl;
+        }
+    }
 
     return rmsNormFn(x_out, self.final_norm, eps, s);
+}
+
+/// Project out `eff_s * (x · r) * r` (+ optional `eff_s * inject`) on a drafter's pre-`final_norm`
+/// residual stream `[1, seq, H]` when all-layer directional ablation (`target_layer < 0`) is active.
+/// Single-layer ablation (`target_layer >= 0`) already applied inside the trunk before captures/hidden
+/// and returns `null` (no-op) so a mid-layer gate vector is never misfired on layer N-1 residuals.
+pub fn applyResidualAblation(x: mlx.mlx_array, ab: ablation_req.Request, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (ab.strength <= 0 or ab.target_layer >= 0) return null;
+    const xsh = mlx.getShape(x);
+    if (xsh.len != 3 or ab.direction.len != @as(usize, @intCast(xsh[2]))) return null;
+    const h: c_int = xsh[2];
+    const r_arr = mlx.mlx_array_new_data(ab.direction.ptr, &[_]c_int{ 1, 1, h }, 3, .float32);
+    if (r_arr.ctx == null) return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(r_arr);
+    const s_arr = mlx.mlx_array_new_float(ab.strength);
+    defer _ = mlx.mlx_array_free(s_arr);
+    var gate_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (gate_arr.ctx != null) {
+        _ = mlx.mlx_array_free(gate_arr);
+    };
+    if (ab.gate) |gv| {
+        if (gv.len != ab.direction.len) return null;
+        gate_arr = mlx.mlx_array_new_data(gv.ptr, &[_]c_int{ 1, 1, h }, 3, .float32);
+        if (gate_arr.ctx == null) return error.OutOfMemory;
+    }
+    var inj_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (inj_arr.ctx != null) {
+        _ = mlx.mlx_array_free(inj_arr);
+    };
+    if (ab.inject) |iv| {
+        if (iv.len != ab.direction.len) return null;
+        inj_arr = mlx.mlx_array_new_data(iv.ptr, &[_]c_int{ 1, 1, h }, 3, .float32);
+        if (inj_arr.ctx == null) return error.OutOfMemory;
+    }
+    const margin_arr = mlx.mlx_array_new_float(ab.margin);
+    defer _ = mlx.mlx_array_free(margin_arr);
+    const sharp_arr = mlx.mlx_array_new_float(ab.sharp);
+    defer _ = mlx.mlx_array_free(sharp_arr);
+    return try projectResidualF32(x, r_arr, s_arr, gate_arr, inj_arr, margin_arr, sharp_arr, s);
+}
+
+/// Per-lane pre-`final_norm` ablation over `[1, n, H]` (batched MTP lanes); returns `null` when no lane
+/// carries an active all-layer ablation (zero allocation on the stock path).
+pub fn applyResidualAblationLanes(x: mlx.mlx_array, abls: []const ?ablation_req.Request, s: mlx.mlx_stream) !?mlx.mlx_array {
+    const xsh = mlx.getShape(x);
+    if (xsh.len != 3 or abls.len == 0 or @as(usize, @intCast(xsh[1])) != abls.len) return null;
+    const n = abls.len;
+    const hidden: usize = @intCast(xsh[2]);
+    var any_active = false;
+    var any_gate = false;
+    var any_inject = false;
+    for (abls) |opt| if (opt) |ab| {
+        if (ab.strength > 0 and ab.target_layer < 0 and ab.direction.len == hidden) {
+            any_active = true;
+            if (ab.gate != null) any_gate = true;
+            if (ab.inject != null) any_inject = true;
+        }
+    };
+    if (!any_active) return null;
+    const rows = try std.heap.c_allocator.alloc(f32, n * hidden);
+    defer std.heap.c_allocator.free(rows);
+    const gate_rows = if (any_gate) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
+    defer if (gate_rows) |gr| std.heap.c_allocator.free(gr);
+    const inj_rows = if (any_inject) try std.heap.c_allocator.alloc(f32, n * hidden) else null;
+    defer if (inj_rows) |ir| std.heap.c_allocator.free(ir);
+    var strengths: [MAX_LANES]f32 = undefined;
+    var margins: [MAX_LANES]f32 = undefined;
+    var sharps: [MAX_LANES]f32 = undefined;
+    for (abls, 0..) |opt, k| {
+        const dst = rows[k * hidden ..][0..hidden];
+        if (opt) |ab| {
+            if (ab.strength > 0 and ab.target_layer < 0 and ab.direction.len == hidden) {
+                @memcpy(dst, ab.direction);
+                strengths[k] = ab.strength;
+                if (gate_rows) |gr| {
+                    const gdst = gr[k * hidden ..][0..hidden];
+                    if (ab.gate) |gv| {
+                        if (gv.len == hidden) {
+                            @memcpy(gdst, gv);
+                            margins[k] = ab.margin;
+                            sharps[k] = ab.sharp;
+                        } else {
+                            @memset(gdst, 0);
+                            margins[k] = -100.0;
+                            sharps[k] = 16.0;
+                        }
+                    } else {
+                        @memset(gdst, 0);
+                        margins[k] = -100.0;
+                        sharps[k] = 16.0;
+                    }
+                }
+                if (inj_rows) |ir| {
+                    const idst = ir[k * hidden ..][0..hidden];
+                    if (ab.inject) |iv| {
+                        if (iv.len == hidden) @memcpy(idst, iv) else @memset(idst, 0);
+                    } else @memset(idst, 0);
+                }
+                continue;
+            }
+        }
+        @memset(dst, 0);
+        strengths[k] = 0;
+        margins[k] = 0;
+        sharps[k] = 16.0;
+        if (gate_rows) |gr| @memset(gr[k * hidden ..][0..hidden], 0);
+        if (inj_rows) |ir| @memset(ir[k * hidden ..][0..hidden], 0);
+    }
+    const nc: c_int = @intCast(n);
+    const hc: c_int = @intCast(hidden);
+    const r_arr = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ 1, nc, hc }, 3, .float32);
+    if (r_arr.ctx == null) return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(r_arr);
+    const s_arr = mlx.mlx_array_new_data(&strengths, &[_]c_int{ 1, nc, 1 }, 3, .float32);
+    if (s_arr.ctx == null) return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(s_arr);
+    var gate_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (gate_arr.ctx != null) {
+        _ = mlx.mlx_array_free(gate_arr);
+    };
+    if (gate_rows) |gr| {
+        gate_arr = mlx.mlx_array_new_data(gr.ptr, &[_]c_int{ 1, nc, hc }, 3, .float32);
+        if (gate_arr.ctx == null) return error.OutOfMemory;
+    }
+    var inj_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (inj_arr.ctx != null) {
+        _ = mlx.mlx_array_free(inj_arr);
+    };
+    if (inj_rows) |ir| {
+        inj_arr = mlx.mlx_array_new_data(ir.ptr, &[_]c_int{ 1, nc, hc }, 3, .float32);
+        if (inj_arr.ctx == null) return error.OutOfMemory;
+    }
+    const margin_arr = mlx.mlx_array_new_data(&margins, &[_]c_int{ 1, nc, 1 }, 3, .float32);
+    if (margin_arr.ctx == null) return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(margin_arr);
+    const sharp_arr = mlx.mlx_array_new_data(&sharps, &[_]c_int{ 1, nc, 1 }, 3, .float32);
+    if (sharp_arr.ctx == null) return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(sharp_arr);
+    return try projectResidualF32(x, r_arr, s_arr, gate_arr, inj_arr, margin_arr, sharp_arr, s);
+}
+
+/// Plugin-side pre-`final_norm` ablation from `abi.Forward.ablation` over `[1, seq_or_lanes, H]`.
+/// `slots == 1` broadcasts across `seq`; `slots == xsh[1]` aligns per lane (`forwardLanes`).
+pub fn applyAbiResidualAblation(x: mlx.mlx_array, ab: *const abi.Ablation, slots: usize, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (ab.targetLayer() >= 0) return null;
+    const strengths = ab.strengths.slice();
+    if (strengths.len == 0 or strengths.len != slots) return null;
+    var any_nonzero = false;
+    for (strengths) |v| {
+        if (v > 0) any_nonzero = true;
+    }
+    if (!any_nonzero) return null;
+    const dirs: mlx.mlx_array = .{ .ctx = ab.directions.ctx };
+    if (dirs.ctx == null) return null;
+    const xsh = mlx.getShape(x);
+    const dsh = mlx.getShape(dirs);
+    if (xsh.len != 3 or dsh.len != 2 or dsh[0] != @as(c_int, @intCast(slots)) or dsh[1] != xsh[2]) return null;
+    const sc: c_int = @intCast(slots);
+    const hc: c_int = xsh[2];
+    var dirs_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dirs_f32);
+    if (mlx.mlx_array_dtype(dirs) == .float32) {
+        try mlx.check(mlx.mlx_array_set(&dirs_f32, dirs));
+    } else {
+        try mlx.check(mlx.mlx_astype(&dirs_f32, dirs, .float32, s));
+    }
+    var r_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r_arr);
+    try mlx.check(mlx.mlx_reshape(&r_arr, dirs_f32, &[_]c_int{ 1, sc, hc }, 3, s));
+    const s_arr = mlx.mlx_array_new_data(strengths.ptr, &[_]c_int{ 1, sc, 1 }, 3, .float32);
+    if (s_arr.ctx == null) return error.OutOfMemory;
+    defer _ = mlx.mlx_array_free(s_arr);
+    var gate_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (gate_arr.ctx != null) {
+        _ = mlx.mlx_array_free(gate_arr);
+    };
+    if (ab.hasGates()) {
+        const ga: mlx.mlx_array = .{ .ctx = ab.gates.ctx };
+        const gsh = mlx.getShape(ga);
+        if (gsh.len == 2 and gsh[0] == sc and gsh[1] == hc) {
+            var gf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gf);
+            if (mlx.mlx_array_dtype(ga) == .float32) try mlx.check(mlx.mlx_array_set(&gf, ga)) else try mlx.check(mlx.mlx_astype(&gf, ga, .float32, s));
+            gate_arr = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&gate_arr, gf, &[_]c_int{ 1, sc, hc }, 3, s));
+        }
+    }
+    var inj_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (inj_arr.ctx != null) {
+        _ = mlx.mlx_array_free(inj_arr);
+    };
+    if (ab.hasInjects()) {
+        const ia: mlx.mlx_array = .{ .ctx = ab.injects.ctx };
+        const ish = mlx.getShape(ia);
+        if (ish.len == 2 and ish[0] == sc and ish[1] == hc) {
+            var inf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(inf);
+            if (mlx.mlx_array_dtype(ia) == .float32) try mlx.check(mlx.mlx_array_set(&inf, ia)) else try mlx.check(mlx.mlx_astype(&inf, ia, .float32, s));
+            inj_arr = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&inj_arr, inf, &[_]c_int{ 1, sc, hc }, 3, s));
+        }
+    }
+    const ms = ab.marginsSlice();
+    const shs = ab.sharpsSlice();
+    const margin_arr = if (ms.len == slots) mlx.mlx_array_new_data(ms.ptr, &[_]c_int{ 1, sc, 1 }, 3, .float32) else mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(margin_arr);
+    const sharp_arr = if (shs.len == slots) mlx.mlx_array_new_data(shs.ptr, &[_]c_int{ 1, sc, 1 }, 3, .float32) else mlx.mlx_array_new_float(16.0);
+    defer _ = mlx.mlx_array_free(sharp_arr);
+    return try projectResidualF32(x, r_arr, s_arr, gate_arr, inj_arr, margin_arr, sharp_arr, s);
+}
+
+fn projectResidualF32(
+    x: mlx.mlx_array,
+    r_arr: mlx.mlx_array,
+    s_arr: mlx.mlx_array,
+    gate_arr: mlx.mlx_array,
+    inj_arr: mlx.mlx_array,
+    margin_arr: mlx.mlx_array,
+    sharp_arr: mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const orig_dt = mlx.mlx_array_dtype(x);
+    var xf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xf);
+    if (orig_dt == .float32) {
+        try mlx.check(mlx.mlx_array_set(&xf, x));
+    } else {
+        try mlx.check(mlx.mlx_astype(&xf, x, .float32, s));
+    }
+    var eff_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eff_s);
+    if (gate_arr.ctx != null) {
+        var xg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xg);
+        try mlx.check(mlx.mlx_multiply(&xg, xf, gate_arr, s));
+        var gdot = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gdot);
+        try mlx.check(mlx.mlx_sum_axis(&gdot, xg, -1, true, s));
+        var shifted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(shifted);
+        try mlx.check(mlx.mlx_subtract(&shifted, gdot, margin_arr, s));
+        var scaled = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scaled);
+        try mlx.check(mlx.mlx_multiply(&scaled, shifted, sharp_arr, s));
+        var sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig);
+        try mlx.check(mlx.mlx_sigmoid(&sig, scaled, s));
+        try mlx.check(mlx.mlx_multiply(&eff_s, s_arr, sig, s));
+    } else {
+        try mlx.check(mlx.mlx_array_set(&eff_s, s_arr));
+    }
+    var xr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xr);
+    try mlx.check(mlx.mlx_multiply(&xr, xf, r_arr, s));
+    var proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(proj);
+    try mlx.check(mlx.mlx_sum_axis(&proj, xr, -1, true, s));
+    var coef = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(coef);
+    try mlx.check(mlx.mlx_multiply(&coef, eff_s, proj, s));
+    var comp = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(comp);
+    try mlx.check(mlx.mlx_multiply(&comp, coef, r_arr, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_subtract(&y, xf, comp, s));
+    if (inj_arr.ctx != null) {
+        var add_term = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(add_term);
+        try mlx.check(mlx.mlx_multiply(&add_term, eff_s, inj_arr, s));
+        var y2 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_add(&y2, y, add_term, s));
+        _ = mlx.mlx_array_free(y);
+        y = y2;
+    }
+    if (orig_dt == .float32) return y;
+    defer _ = mlx.mlx_array_free(y);
+    var cast_out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&cast_out, y, orig_dt, s));
+    return cast_out;
 }
 
 pub const StepOut = struct {
@@ -2783,6 +3076,20 @@ pub fn forwardWithMrope(
     want_logits: bool,
     mrope_ctx: ?MropeContext,
 ) !StepOut {
+    return forwardWithMropeAblation(self, target, cache, id_arr, hidden, rope_offset, want_logits, mrope_ctx, null);
+}
+
+pub fn forwardWithMropeAblation(
+    self: *const MtpModel,
+    target: anytype,
+    cache: *KVCache,
+    id_arr: mlx.mlx_array,
+    hidden: mlx.mlx_array,
+    rope_offset: c_int,
+    want_logits: bool,
+    mrope_ctx: ?MropeContext,
+    ablation: ?ablation_req.Request,
+) !StepOut {
     const s = self.s;
     const cfg = &target.config;
     const hidden_size: c_int = @intCast(cfg.hidden_size);
@@ -2822,7 +3129,7 @@ pub fn forwardWithMrope(
             try mlx.check(mlx.mlx_slice(&hid_last, hidden, &start1, 3, &stop1, 3, &strides3, 3, s));
         }
         try appendKvOnly(self, target, cache, ids_head, hid_head, rope_offset, mrope_ctx);
-        return forwardWithMrope(self, target, cache, ids_last, hid_last, rope_offset + seq_len - 1, true, mrope_ctx);
+        return forwardWithMropeAblation(self, target, cache, ids_last, hid_last, rope_offset + seq_len - 1, true, mrope_ctx, ablation);
     }
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.query_pre_attn_scalar)));
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
@@ -2880,7 +3187,7 @@ pub fn forwardWithMrope(
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, mask_mode, none_mask, .{ .ctx = null }, seq_len > 1 and sdpa_mod.sdpaForceFused(q_rope, kv_view.k), s));
     }
 
-    const post = try backChain(self, target, attn_out, front.gate, front.x, seq_len);
+    const post = try backChain(self, target, attn_out, front.gate, front.x, seq_len, ablation, null);
 
     // Logits (and the chained hidden) are only ever consumed for the LAST
     // row — the draft chain's next token / confidence. Multi-row calls (the
@@ -2921,6 +3228,7 @@ pub const Lane = struct {
     /// `[1, 1, H]`.
     hidden: mlx.mlx_array,
     rope_offset: c_int,
+    ablation: ?ablation_req.Request = null,
 };
 
 pub const MAX_LANES = 32;
@@ -3012,7 +3320,9 @@ pub fn forwardLanes(self: *const MtpModel, target: anytype, lanes: []const Lane)
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_concatenate_axis(&attn_out, vec, 2, s));
     }
-    return backChain(self, target, attn_out, front.gate, front.x, @intCast(n));
+    var lane_abls: [MAX_LANES]?ablation_req.Request = undefined;
+    for (lanes, 0..) |lane, k| lane_abls[k] = lane.ablation;
+    return backChain(self, target, attn_out, front.gate, front.x, @intCast(n), null, lane_abls[0..n]);
 }
 
 /// Append committed-history entries: pair `hidden[:, i, :]` with
@@ -5230,4 +5540,68 @@ test "mtp: maskRows preserves bfloat16 dtype" {
     try testing.expect(got[1] == -std.math.inf(f32));
     try testing.expect(got[4] == -std.math.inf(f32));
     try testing.expect(got[7] == -std.math.inf(f32));
+}
+
+test "mtp/dflash residual ablation: static, adaptive+inject, target_layer no-op, mixed lanes, and ABI parity" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const x_data = [_]f32{ 3, -1, 0, 0, 3, 2, 0, 0 };
+    const x = mlx.mlx_array_new_data(&x_data, &[_]c_int{ 1, 2, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(x);
+
+    const dir = [_]f32{ 1, 0, 0, 0 };
+    const gate = [_]f32{ 0, 1, 0, 0 };
+    const inj = [_]f32{ 0, 0, 0, 2 };
+
+    // 1. Single-layer ablation (target_layer >= 0) is a no-op on drafter pre-final_norm residuals.
+    const single_layer_req: ablation_req.Request = .{ .direction = &dir, .strength = 1.0, .key = 1, .target_layer = 28 };
+    try testing.expect((try applyResidualAblation(x, single_layer_req, s)) == null);
+
+    // 2. All-layer static ablation erases dim 0 across both rows.
+    const static_req: ablation_req.Request = .{ .direction = &dir, .strength = 1.0, .key = 2, .target_layer = -1 };
+    const y_static = (try applyResidualAblation(x, static_req, s)).?;
+    defer _ = mlx.mlx_array_free(y_static);
+    try mlx.check(mlx.mlx_array_eval(y_static));
+    const sp = mlx.mlx_array_data_float32(y_static).?;
+    try testing.expectApproxEqAbs(@as(f32, 0.0), sp[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -1.0), sp[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), sp[4], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), sp[5], 1e-5);
+
+    // 3. Mixed lanes: lane 0 stock (unchanged), lane 1 adaptive+inject (erases dim 0, injects dim 3).
+    const adapt_req: ablation_req.Request = .{
+        .direction = &dir,
+        .strength = 1.0,
+        .key = 3,
+        .gate = &gate,
+        .inject = &inj,
+        .margin = 0.5,
+        .sharp = 16.0,
+        .target_layer = -1,
+    };
+    const lane_abls = [_]?ablation_req.Request{ null, adapt_req };
+    const y_lanes = (try applyResidualAblationLanes(x, &lane_abls, s)).?;
+    defer _ = mlx.mlx_array_free(y_lanes);
+    try mlx.check(mlx.mlx_array_eval(y_lanes));
+    const lp = mlx.mlx_array_data_float32(y_lanes).?;
+    // Lane 0 untouched
+    try testing.expectApproxEqAbs(@as(f32, 3.0), lp[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -1.0), lp[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), lp[3], 1e-5);
+    // Lane 1 erased + injected
+    try testing.expectApproxEqAbs(@as(f32, 0.0), lp[4], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), lp[5], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), lp[7], 1e-4);
+
+    // 4. Plugin ABI path (`applyAbiResidualAblation`) matches solo static output identically.
+    const d_arr = mlx.mlx_array_new_data(&dir, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(d_arr);
+    const strengths = [_]f32{1.0};
+    const abi_ab: abi.Ablation = .{ .directions = .{ .ctx = d_arr.ctx }, .strengths = .of(&strengths), .target_layer = -1 };
+    const y_abi = (try applyAbiResidualAblation(x, &abi_ab, 1, s)).?;
+    defer _ = mlx.mlx_array_free(y_abi);
+    try mlx.check(mlx.mlx_array_eval(y_abi));
+    const ap = mlx.mlx_array_data_float32(y_abi).?;
+    for (0..8) |idx| try testing.expectApproxEqAbs(sp[idx], ap[idx], 1e-5);
 }

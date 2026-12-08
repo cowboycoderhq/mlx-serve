@@ -14,6 +14,7 @@ const KVCache = transformer_mod.KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ssmEntryBytes = @import("../ssm/entry.zig").ssmEntryBytes;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
+const ablation_req = @import("../../../sdk/request/ablation.zig");
 const testing = std.testing;
 
 
@@ -97,9 +98,24 @@ pub const MtpHeadRef = union(enum) {
         mrope_ctx: ?mtp_mod.MropeContext,
         host_ids: ?[]const u32,
     ) !mtp_mod.StepOut {
+        return self.forwardWithAblation(target, cache, id_arr, hidden, rope_offset, want, mrope_ctx, host_ids, null);
+    }
+
+    pub fn forwardWithAblation(
+        self: MtpHeadRef,
+        target: *Transformer,
+        cache: *MtpCacheRef,
+        id_arr: mlx.mlx_array,
+        hidden: mlx.mlx_array,
+        rope_offset: c_int,
+        want: mtp_mod.StepWant,
+        mrope_ctx: ?mtp_mod.MropeContext,
+        host_ids: ?[]const u32,
+        ablation: ?ablation_req.Request,
+    ) !mtp_mod.StepOut {
         return switch (self) {
-            .plugin => |h| h.forward(target, &cache.plugin, id_arr, hidden, rope_offset, want, mrope_ctx, host_ids != null),
-            .qwen => |h| mtp_mod.forwardWithMrope(h, target, &cache.qwen, id_arr, hidden, rope_offset, want == .logits, mrope_ctx),
+            .plugin => |h| h.forwardWithAblation(target, &cache.plugin, id_arr, hidden, rope_offset, want, mrope_ctx, host_ids != null, ablation),
+            .qwen => |h| mtp_mod.forwardWithMropeAblation(h, target, &cache.qwen, id_arr, hidden, rope_offset, want == .logits, mrope_ctx, ablation),
             .qwen4 => |t| blk: {
                 cache.activate();
                 break :blk qwen4Step(t, id_arr, hidden, rope_offset, want, mrope_ctx);
@@ -215,7 +231,7 @@ pub const MtpHeadRef = union(enum) {
         };
     }
 
-    pub const Lane = struct { cache: *MtpCacheRef, id: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int };
+    pub const Lane = struct { cache: *MtpCacheRef, id: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int, ablation: ?ablation_req.Request = null };
 
     /// One draft step for every lane as the rows of one head forward; the post-norm rows `[1, N, H]`.
     pub fn forwardLanes(self: MtpHeadRef, target: *Transformer, lanes: []const Lane) !mlx.mlx_array {
@@ -223,12 +239,12 @@ pub const MtpHeadRef = union(enum) {
         switch (self) {
             .qwen => |h| {
                 var ls: [mtp_mod.MAX_LANES]mtp_mod.Lane = undefined;
-                for (lanes, 0..) |l, k| ls[k] = .{ .cache = &l.cache.qwen, .id = l.id, .hidden = l.hidden, .rope_offset = l.rope_offset };
+                for (lanes, 0..) |l, k| ls[k] = .{ .cache = &l.cache.qwen, .id = l.id, .hidden = l.hidden, .rope_offset = l.rope_offset, .ablation = l.ablation };
                 return mtp_mod.forwardLanes(h, target, ls[0..lanes.len]);
             },
             .plugin => |h| {
                 var ls: [mtp_mod.MAX_LANES]plugin_head.Head.Lane = undefined;
-                for (lanes, 0..) |l, k| ls[k] = .{ .ref = &l.cache.plugin, .id = l.id, .hidden = l.hidden, .rope_offset = l.rope_offset };
+                for (lanes, 0..) |l, k| ls[k] = .{ .ref = &l.cache.plugin, .id = l.id, .hidden = l.hidden, .rope_offset = l.rope_offset, .ablation = l.ablation };
                 return h.forwardLanes(ls[0..lanes.len]);
             },
             .qwen4 => return error.MtpLaneCount,

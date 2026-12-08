@@ -94,8 +94,8 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             var merged_host: [MAX_ROUND_DRAFTS + 2]u32 = undefined;
             @memcpy(merged_host[0..st.n], st.host_ids[0..st.n]);
             merged_host[st.n] = chain.t1;
-            break :blk try head.forward(xfm, mc, merged_ids, merged_hidden, @intCast(st.off0), want, mtp_mrope_ctx, merged_host[0 .. st.n + 1]);
-        } else try head.forward(xfm, mc, prev_tok_arr, h_prev_arg, @intCast(chain.off0 + i), want, mtp_mrope_ctx, if (i == 0) &.{chain.t1} else null);
+            break :blk try head.forwardWithAblation(xfm, mc, merged_ids, merged_hidden, @intCast(st.off0), want, mtp_mrope_ctx, merged_host[0 .. st.n + 1], self.ctx.ablation);
+        } else try head.forwardWithAblation(xfm, mc, prev_tok_arr, h_prev_arg, @intCast(chain.off0 + i), want, mtp_mrope_ctx, if (i == 0) &.{chain.t1} else null, self.ctx.ablation);
         errdefer {
             if (step_out.logits.ctx != null) _ = mlx.mlx_array_free(step_out.logits);
             _ = mlx.mlx_array_free(step_out.hidden_next);
@@ -440,6 +440,7 @@ pub fn mtpChainBuildLanes(gens: []const *Generator, chains: []MtpPreDraft, from:
                 .id = if (i == 0) c.t1_arr else c.draft_arrs[i - 1],
                 .hidden = if (c.h_chain) |h| h else g.last_hidden,
                 .rope_offset = @intCast(c.off0 + i),
+                .ablation = g.ctx.ablation,
             };
         }
         const post = try head.forwardLanes(xfm, lanes[0..n]);

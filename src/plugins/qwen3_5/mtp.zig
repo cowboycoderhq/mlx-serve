@@ -146,7 +146,7 @@ pub fn forward(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut) !voi
         _ = mlx.mlx_array_free(x);
     };
     if (f.logits == .none and !f.want_hidden) return appendKvOnly(h, kv, ids, hidden, off, mr);
-    const post = try forwardRows(h, kv, ids, hidden, off, f.logits == .last_row, mr);
+    const post = try forwardRows(h, kv, ids, hidden, off, f.logits == .last_row, mr, if (f.size >= @offsetOf(abi.Forward, "ablation") + @sizeOf(?*const abi.Ablation)) f.ablation else null);
     out.hidden = .{ .ctx = post.ctx };
 }
 
@@ -425,7 +425,7 @@ fn front(h: *const Head, ids: Array, hidden: Array, n: c_int) !Front {
 
 /// The post-attention half over `attn` `[1, heads, n, D]`: o(attn * sigmoid(gate)), the residual, the MLP, the final
 /// norm; `[1, n, H]`.
-fn back(h: *const Head, fr: *const Front, attn: Array, n: c_int) !Array {
+fn back(h: *const Head, fr: *const Front, attn: Array, n: c_int, ablation: ?*const abi.Ablation, abl_slots: usize) !Array {
     const m = &h.m;
     const s = m.s;
     const c = h.c;
@@ -454,11 +454,17 @@ fn back(h: *const Head, fr: *const Front, attn: Array, n: c_int) !Array {
     var xo = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xo);
     try mlx.check(mlx.mlx_add(&xo, h1, down, s));
+    if (ablation) |ab| {
+        if (try mtp_mod.applyAbiResidualAblation(xo, ab, abl_slots, s)) |abl| {
+            _ = mlx.mlx_array_free(xo);
+            xo = abl;
+        }
+    }
     return rmsNorm(xo, m.final_norm, eps, s);
 }
 
 /// The head layer over `n` rows at `off`; the last row's normed output.
-fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, want_logits: bool, mr: ?[2]Array) !Array {
+fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, want_logits: bool, mr: ?[2]Array, ablation: ?*const abi.Ablation) !Array {
     const m = &h.m;
     const s = m.s;
     const c = h.c;
@@ -474,7 +480,7 @@ fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, wa
         const hid_last = try sliceRows(hidden, n - 1, n, s);
         defer _ = mlx.mlx_array_free(hid_last);
         try appendKvOnly(h, kv, ids_head, hid_head, off, null);
-        return forwardRows(h, kv, ids_last, hid_last, off + n - 1, true, null);
+        return forwardRows(h, kv, ids_last, hid_last, off + n - 1, true, null, ablation);
     }
     const fr = try front(h, ids, hidden, n);
     defer fr.deinit();
@@ -499,7 +505,7 @@ fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, wa
         const mode: [*:0]const u8 = if (n > 1) "causal" else "";
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn, qro, vk, vv, h.scale(), mode, none, .{ .ctx = null }, n > 1 and sdpaForceFused(qro, vk), s));
     }
-    const post = try back(h, &fr, attn, n);
+    const post = try back(h, &fr, attn, n, ablation, 1);
     if (n == 1) return post;
     defer _ = mlx.mlx_array_free(post);
     var last = mlx.mlx_array_new();
@@ -600,7 +606,7 @@ pub fn forwardLanes(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut)
     const vec = mlx.mlx_vector_array_new_data(&outs, n);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_concatenate_axis(&attn, vec, 2, s));
-    const post = try back(h, &fr, attn, nc);
+    const post = try back(h, &fr, attn, nc, if (f.size >= @offsetOf(abi.Forward, "ablation") + @sizeOf(?*const abi.Ablation)) f.ablation else null, n);
     out.hidden = .{ .ctx = post.ctx };
 }
 

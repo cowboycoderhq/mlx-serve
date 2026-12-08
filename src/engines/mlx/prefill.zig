@@ -169,7 +169,7 @@ fn importModuleSnapshot(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, ma
 /// takes nothing an earlier request left.
 fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transformer) bool {
     const tok = slot.model.tokenizer orelse return false;
-    const p = (hc.respellPrompt(slot.allocator, slot.full_prompt, slot.media, slot.has_tools, slot.cache.config, tok) catch null) orelse return false;
+    const p = (hc.respellPromptForVariant(slot.allocator, slot.full_prompt, slot.media, slot.has_tools, slot.cache.config, tok, slot.cache_variant) catch null) orelse return false;
     // Admission billed the prompt as sent plus `max_tokens` and checked the context: the respelling stays inside both.
     const billed = slot.full_prompt.len + slot.max_tokens;
     const context: usize = @import("admission/context.zig").getEffectiveContextLength(&xfm.config);
@@ -327,7 +327,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     }
     if (module_binding == null) if (slot.prefix_cache) |hc| {
-        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.cache_variant == 0 and slot.mrope_pos == null and respellPrompt(slot, hc, xfm_ptr))
+        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.mrope_pos == null and respellPrompt(slot, hc, xfm_ptr))
             prefill_tokens = slot.full_prompt;
         {
             // Only build a restore target when this request will actually
@@ -354,7 +354,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             const mtp_head = if (mtp_target) |*mc| mc.head() else null;
             // Restore by move: the slot names itself, opting into the checkout; `finishSlot`
             // releases it on every path that ends the slot.
-            const lookup = hc.lookupAndRestoreWithMedia(
+            const lookup = hc.lookupAndRestoreWithVariant(
                 &slot.cache,
                 &slot.moe_seq_offset,
                 slot.ssm_entries,
@@ -365,7 +365,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null,
                 if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head, .tail_hidden = &mtp_tail } else null,
                 @intFromPtr(slot),
-                slot.skip_prefix_cache or slot.cache_variant != 0,
+                slot.skip_prefix_cache,
+                slot.cache_variant,
             ) catch |err| blk: {
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };

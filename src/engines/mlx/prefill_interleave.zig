@@ -371,9 +371,9 @@ fn admitSmallAtBoundary(ic: *InterleaveCtx, share: f32, budget: *BoundaryBudget,
 /// that skips the cache, or carries media (media rows are never matched by token), counts whole.
 pub fn slotUncachedTail(slot: *Slot) usize {
     const total = slot.full_prompt.len;
-    if (slot.skip_prefix_cache or slot.cache_variant != 0 or slot.media.len > 0) return total;
+    if (slot.skip_prefix_cache or slot.media.len > 0) return total;
     const hc = if (slot.prefix_cache) |p| p else return total;
-    return total - @min(total, hc.peekMatchedTokens(slot.full_prompt, slot.has_tools, slot.cache.config, slot.ssm_entries != null));
+    return total - @min(total, hc.peekMatchedTokensForVariant(slot.full_prompt, slot.has_tools, slot.cache.config, slot.ssm_entries != null, slot.cache_variant));
 }
 
 pub const OwedTicks = struct { ticks: u32, spent_ns: u64 };

@@ -326,7 +326,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const noise_embeds = try xfm.rawEmbedding(noise_input);
     defer _ = mlx.mlx_array_free(noise_embeds);
 
-    const blk_hidden = try dflash_mod.forwardBlock(model, dctx, noise_embeds, anchor_pos);
+    const blk_hidden = try dflash_mod.forwardBlockWithAblation(model, dctx, noise_embeds, anchor_pos, self.ctx.ablation);
     defer _ = mlx.mlx_array_free(blk_hidden);
     if (tracing) {
         try mlx.check(mlx.mlx_array_eval(blk_hidden));
